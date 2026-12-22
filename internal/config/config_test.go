@@ -113,3 +113,50 @@ func TestLoadLogLevelAndOrigins(t *testing.T) {
 		t.Error("expected an error for an unknown LOG_LEVEL")
 	}
 }
+
+func TestLoadUsesGitLabTokenForOneHostOnly(t *testing.T) {
+	const (
+		first  = `{"id":"a","platform":"gitlab","host":"git.example.com","repo":"g/a"}`
+		same   = `{"id":"b","platform":"gitlab","host":"GIT.example.com","repo":"g/b"}`
+		other  = `{"id":"c","platform":"gitlab","host":"git.example.org","repo":"g/c"}`
+		ownKey = `{"id":"c","platform":"gitlab","host":"git.example.org","repo":"g/c","token":"own-test"}`
+	)
+
+	cases := []struct {
+		name, shared, json string
+		wantTokens         []string // nil means Load must fail
+	}{
+		{"one host", "lab-test", first + "," + same, []string{"lab-test", "lab-test"}},
+		{"second host without token", "lab-test", first + "," + other, nil},
+		{"second host with its own token", "lab-test", first + "," + ownKey, []string{"lab-test", "own-test"}},
+		{"no shared token", "", first + "," + other, []string{"", ""}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MARKETPLACES_JSON", "["+tc.json+"]")
+			t.Setenv("GITLAB_TOKEN", tc.shared)
+			t.Setenv("AUTH_MODE", "disabled")
+
+			cfg, err := config.Load()
+			if tc.wantTokens == nil {
+				if err == nil || !strings.Contains(err.Error(), "needs its own token") {
+					t.Fatalf("error = %v, want a request for an own token", err)
+				}
+
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() unexpected error: %v", err)
+			}
+
+			var got []string
+			for _, mp := range cfg.Marketplaces {
+				got = append(got, mp.Token)
+			}
+			if !slices.Equal(got, tc.wantTokens) {
+				t.Fatalf("tokens = %q, want %q", got, tc.wantTokens)
+			}
+		})
+	}
+}

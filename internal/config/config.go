@@ -88,64 +88,11 @@ func Load() (Config, error) {
 
 func loadMarketplaces(cfg *Config) error {
 	if rawJSON := strings.TrimSpace(os.Getenv("MARKETPLACES_JSON")); rawJSON != "" {
-		var mps []MarketplaceConfig
-		if err := json.Unmarshal([]byte(rawJSON), &mps); err != nil {
-			return fmt.Errorf("invalid MARKETPLACES_JSON: %w", err)
-		}
-
-		seen := make(map[string]struct{}, len(mps))
-
-		for i := range mps {
-			mp := normalizeMarketplace(mps[i])
-			if mp.ID == "" || mp.Repo == "" || mp.Host == "" {
-				return fmt.Errorf("MARKETPLACES_JSON[%d] requires id, host, and repo", i)
-			}
-
-			if mp.Platform != "github" && mp.Platform != "gitlab" {
-				return fmt.Errorf("MARKETPLACES_JSON[%d] has unsupported platform %q", i, mp.Platform)
-			}
-
-			// Archives of the github platform always come from api.github.com, so a
-			// token for another host must not be sent there.
-			if mp.Platform == "github" && !strings.EqualFold(mp.Host, "github.com") {
-				return fmt.Errorf("MARKETPLACES_JSON[%d]: platform github supports only host github.com, got %q", i, mp.Host)
-			}
-
-			if _, dup := seen[mp.ID]; dup {
-				return fmt.Errorf("MARKETPLACES_JSON[%d] repeats id %q", i, mp.ID)
-			}
-
-			seen[mp.ID] = struct{}{}
-			cfg.AllowedHosts[strings.ToLower(mp.Host)] = struct{}{}
-			cfg.Marketplaces = append(cfg.Marketplaces, mp)
+		if err := loadMarketplacesJSON(cfg, rawJSON); err != nil {
+			return err
 		}
 	} else {
-		if repo := strings.TrimSpace(os.Getenv("PUBLIC_MARKETPLACE_REPO")); repo != "" {
-			cfg.Marketplaces = append(cfg.Marketplaces, MarketplaceConfig{
-				ID:       "public",
-				Platform: "github",
-				Host:     "github.com",
-				Repo:     strings.Trim(repo, "/"),
-				Ref:      envOrDefault("PUBLIC_MARKETPLACE_REF", "main"),
-				Token:    os.Getenv("GITHUB_TOKEN"),
-				Priority: 10,
-			})
-		}
-
-		host := cleanHost(os.Getenv("INTERNAL_GITLAB_HOST"))
-		repo := strings.TrimSpace(os.Getenv("INTERNAL_MARKETPLACE_REPO"))
-		if host != "" && repo != "" {
-			cfg.AllowedHosts[strings.ToLower(host)] = struct{}{}
-			cfg.Marketplaces = append(cfg.Marketplaces, MarketplaceConfig{
-				ID:       "internal",
-				Platform: "gitlab",
-				Host:     host,
-				Repo:     strings.Trim(repo, "/"),
-				Ref:      envOrDefault("INTERNAL_MARKETPLACE_REF", "main"),
-				Token:    os.Getenv("GITLAB_TOKEN"),
-				Priority: 100,
-			})
-		}
+		loadMarketplacesEnv(cfg)
 	}
 
 	if len(cfg.Marketplaces) == 0 {
@@ -154,6 +101,80 @@ func loadMarketplaces(cfg *Config) error {
 	}
 
 	return nil
+}
+
+func loadMarketplacesJSON(cfg *Config, rawJSON string) error {
+	var mps []MarketplaceConfig
+	if err := json.Unmarshal([]byte(rawJSON), &mps); err != nil {
+		return fmt.Errorf("invalid MARKETPLACES_JSON: %w", err)
+	}
+
+	seen := make(map[string]struct{}, len(mps))
+	sharedTokenHost := "" // GitLab host that uses GITLAB_TOKEN
+
+	for i := range mps {
+		mp := normalizeMarketplace(mps[i])
+		if mp.ID == "" || mp.Repo == "" || mp.Host == "" {
+			return fmt.Errorf("MARKETPLACES_JSON[%d] requires id, host, and repo", i)
+		}
+
+		if mp.Platform != "github" && mp.Platform != "gitlab" {
+			return fmt.Errorf("MARKETPLACES_JSON[%d] has unsupported platform %q", i, mp.Platform)
+		}
+
+		// Archives of the github platform always come from api.github.com, so a
+		// token for another host must not be sent there.
+		if mp.Platform == "github" && !strings.EqualFold(mp.Host, "github.com") {
+			return fmt.Errorf("MARKETPLACES_JSON[%d]: platform github supports only host github.com, got %q", i, mp.Host)
+		}
+
+		if mp.Platform == "gitlab" && mps[i].Token == "" && mp.Token != "" {
+			if sharedTokenHost != "" && !strings.EqualFold(sharedTokenHost, mp.Host) {
+				return fmt.Errorf("MARKETPLACES_JSON[%d] needs its own token: GITLAB_TOKEN is already used for host %q", i, sharedTokenHost)
+			}
+
+			sharedTokenHost = mp.Host
+		}
+
+		if _, dup := seen[mp.ID]; dup {
+			return fmt.Errorf("MARKETPLACES_JSON[%d] repeats id %q", i, mp.ID)
+		}
+
+		seen[mp.ID] = struct{}{}
+		cfg.AllowedHosts[strings.ToLower(mp.Host)] = struct{}{}
+		cfg.Marketplaces = append(cfg.Marketplaces, mp)
+	}
+
+	return nil
+}
+
+func loadMarketplacesEnv(cfg *Config) {
+	if repo := strings.TrimSpace(os.Getenv("PUBLIC_MARKETPLACE_REPO")); repo != "" {
+		cfg.Marketplaces = append(cfg.Marketplaces, MarketplaceConfig{
+			ID:       "public",
+			Platform: "github",
+			Host:     "github.com",
+			Repo:     strings.Trim(repo, "/"),
+			Ref:      envOrDefault("PUBLIC_MARKETPLACE_REF", "main"),
+			Token:    os.Getenv("GITHUB_TOKEN"),
+			Priority: 10,
+		})
+	}
+
+	host := cleanHost(os.Getenv("INTERNAL_GITLAB_HOST"))
+	repo := strings.TrimSpace(os.Getenv("INTERNAL_MARKETPLACE_REPO"))
+	if host != "" && repo != "" {
+		cfg.AllowedHosts[strings.ToLower(host)] = struct{}{}
+		cfg.Marketplaces = append(cfg.Marketplaces, MarketplaceConfig{
+			ID:       "internal",
+			Platform: "gitlab",
+			Host:     host,
+			Repo:     strings.Trim(repo, "/"),
+			Ref:      envOrDefault("INTERNAL_MARKETPLACE_REF", "main"),
+			Token:    os.Getenv("GITLAB_TOKEN"),
+			Priority: 100,
+		})
+	}
 }
 
 func normalizeMarketplace(mp MarketplaceConfig) MarketplaceConfig {
