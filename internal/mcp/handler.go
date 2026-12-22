@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ const (
 	ServerName      = "agent-skills-mcp"
 	ServerVersion   = "1.0.0"
 	maxRequestBytes = 1 << 20 // 1 MiB
+	maxBatchSize    = 50
 )
 
 // Handler implements the MCP StreamableHTTP transport (JSON-RPC 2.0 over HTTP POST).
@@ -97,33 +99,74 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req rpcRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSON(w, http.StatusBadRequest, rpcResponse{
-			JSONRPC: "2.0",
-			Error:   &rpcError{Code: -32700, Message: "invalid JSON-RPC payload"},
-		})
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+		h.serveBatch(w, body)
 
 		return
 	}
 
-	if req.JSONRPC != "2.0" || req.Method == "" {
-		writeJSON(w, http.StatusBadRequest, rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &rpcError{Code: -32600, Message: "invalid JSON-RPC 2.0 request"},
-		})
+	status, resp := h.handleMessage(body)
+	if status == http.StatusAccepted {
+		w.WriteHeader(status)
 
 		return
 	}
 
-	if len(req.ID) == 0 || string(req.ID) == "null" {
+	writeJSON(w, status, resp)
+}
+
+// serveBatch answers a JSON-RPC batch with one response per request.
+func (h *Handler) serveBatch(w http.ResponseWriter, body []byte) {
+	var messages []json.RawMessage
+	if err := json.Unmarshal(body, &messages); err != nil {
+		writeJSON(w, http.StatusBadRequest, errResponse(nil, -32700, "invalid JSON-RPC payload"))
+
+		return
+	}
+
+	if len(messages) == 0 || len(messages) > maxBatchSize {
+		writeJSON(w, http.StatusBadRequest, errResponse(nil, -32600, fmt.Sprintf("batch must hold 1 to %d messages", maxBatchSize)))
+
+		return
+	}
+
+	responses := make([]rpcResponse, 0, len(messages))
+
+	for _, msg := range messages {
+		if status, resp := h.handleMessage(msg); status != http.StatusAccepted {
+			responses = append(responses, resp)
+		}
+	}
+
+	if len(responses) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, h.dispatch(req))
+	writeJSON(w, http.StatusOK, responses)
+}
+
+// handleMessage processes one JSON-RPC message. Status 202 marks a notification, which has no response.
+func (h *Handler) handleMessage(body []byte) (int, rpcResponse) {
+	var req rpcRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return http.StatusBadRequest, errResponse(nil, -32700, "invalid JSON-RPC payload")
+	}
+
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		return http.StatusBadRequest, errResponse(req.ID, -32600, "invalid JSON-RPC 2.0 request")
+	}
+
+	if len(req.ID) == 0 || string(req.ID) == "null" {
+		return http.StatusAccepted, rpcResponse{}
+	}
+
+	return http.StatusOK, h.dispatch(req)
+}
+
+func errResponse(id json.RawMessage, code int, msg string) rpcResponse {
+	return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg}}
 }
 
 func (h *Handler) dispatch(req rpcRequest) rpcResponse {

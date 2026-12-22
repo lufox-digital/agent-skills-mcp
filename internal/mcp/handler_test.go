@@ -128,6 +128,50 @@ func TestTransportRejectsInvalidRequests(t *testing.T) {
 	}
 }
 
+func TestBatchRequests(t *testing.T) {
+	h := mcp.NewHandler(store.New())
+	ping := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	note := `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+
+	cases := []struct {
+		name     string
+		body     string
+		wantCode int
+		wantBody string
+	}{
+		{
+			"one response per request", " [" + ping + "," + note + `,{"jsonrpc":"2.0","id":"b","method":"nope"}]`, http.StatusOK,
+			`[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":"b","error":{"code":-32601,"message":"method \"nope\" not found"}}]`,
+		},
+		{
+			"invalid message next to a valid one", "[1," + ping + "]", http.StatusOK,
+			`[{"jsonrpc":"2.0","error":{"code":-32700,"message":"invalid JSON-RPC payload"}},{"jsonrpc":"2.0","id":1,"result":{}}]`,
+		},
+		{"only notifications", "[" + note + "]", http.StatusAccepted, ""},
+		{
+			"empty", "[]", http.StatusBadRequest,
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"batch must hold 1 to 50 messages"}}`,
+		},
+		{
+			"too many messages", "[" + strings.Repeat(ping+",", 50) + ping + "]", http.StatusBadRequest,
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"batch must hold 1 to 50 messages"}}`,
+		},
+		{
+			"malformed", "[" + ping, http.StatusBadRequest,
+			`{"jsonrpc":"2.0","error":{"code":-32700,"message":"invalid JSON-RPC payload"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postRPC(t, h, tc.body)
+			if got := strings.TrimSpace(rec.Body.String()); rec.Code != tc.wantCode || got != tc.wantBody {
+				t.Fatalf("got %d %s\nwant %d %s", rec.Code, got, tc.wantCode, tc.wantBody)
+			}
+		})
+	}
+}
+
 func TestToolCallResults(t *testing.T) {
 	st := store.New()
 	st.Replace([]*store.Skill{
