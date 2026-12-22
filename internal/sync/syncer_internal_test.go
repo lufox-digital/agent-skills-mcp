@@ -405,6 +405,33 @@ func TestSyncOnceDropsGoneMarketplaceWhileAnotherFails(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestSyncErrorsOmitRedirectURL(t *testing.T) {
+	s, st := newTestSyncer(&fakeForge{}, githubMarketplace())
+	s.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "codeload.github.com" {
+			return nil, errors.New("connection reset")
+		}
+
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": {"https://codeload.github.com/org/skills?token=temporary"}},
+			Body:       http.NoBody,
+			Request:    req,
+		}, nil
+	})
+
+	s.SyncOnce(t.Context())
+
+	errs := st.Stats().Errors
+	if len(errs) != 1 || !strings.Contains(errs[0], "connection reset") || strings.Contains(errs[0], "temporary") {
+		t.Fatalf("errors = %v, want the cause without the redirect URL", errs)
+	}
+}
+
 func TestBuildArchiveURL(t *testing.T) {
 	cases := []struct {
 		platform, ref string

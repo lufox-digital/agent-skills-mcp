@@ -375,7 +375,13 @@ func (s *Syncer) fetchRepoTarball(ctx context.Context, platform, host, repo, ref
 
 	resp, err := s.client.Do(req) //nolint:gosec // Host is verified against AllowedHosts allowlist above
 	if err != nil {
-		return nil, err
+		// url.Error carries the full URL. After a redirect of a private GitHub
+		// archive that URL holds a temporary access token.
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			err = urlErr.Err
+		}
+
+		return nil, fmt.Errorf("download from %s: %w", host, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
