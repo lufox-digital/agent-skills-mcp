@@ -25,3 +25,18 @@ jobs:
     permissions:
       contents: read
       security-events: write
+
+  container:
+    uses: lufox-digital/.github/.github/workflows/build-container.yml@main
+    with:
+      image-name: agent-skills-mcp
+      platforms: linux/amd64
+      push: false
+      load: true
+    # The called workflow declares all of these scopes, also for a build without push.
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      id-token: write
+      attestations: write
