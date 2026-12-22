@@ -7,7 +7,8 @@ COPY go.mod ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-RUN CGO_ENABLED=0 GOOS=linux go test -race ./... \
+# The race detector needs cgo; the shipped binary is built without it.
+RUN CGO_ENABLED=1 GOOS=linux go test -race ./... \
     && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/agent-skills-mcp ./cmd/agent-skills-mcp
 
 FROM gcr.io/distroless/static-debian12:nonroot
