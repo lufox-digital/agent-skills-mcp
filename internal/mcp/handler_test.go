@@ -82,6 +82,107 @@ func TestMCPInitializeNotificationAndTools(t *testing.T) {
 	}
 }
 
+func TestTransportRejectsInvalidRequests(t *testing.T) {
+	h := mcp.NewHandler(store.New())
+
+	cases := []struct {
+		name     string
+		method   string
+		body     string
+		wantCode int
+		wantRPC  int
+	}{
+		{"delete ends session", http.MethodDelete, "", http.StatusNoContent, 0},
+		{"get is not supported", http.MethodGet, "", http.StatusMethodNotAllowed, 0},
+		{"malformed JSON", http.MethodPost, "{", http.StatusBadRequest, -32700},
+		{"wrong JSON-RPC version", http.MethodPost, `{"jsonrpc":"1.0","id":1,"method":"ping"}`, http.StatusBadRequest, -32600},
+		{"missing method", http.MethodPost, `{"jsonrpc":"2.0","id":1}`, http.StatusBadRequest, -32600},
+		{"oversized body", http.MethodPost, strings.Repeat(" ", 1<<20+1), http.StatusRequestEntityTooLarge, -32600},
+		{"unknown method", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"nope"}`, http.StatusOK, -32601},
+		{"invalid call params", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}`, http.StatusOK, -32602},
+		{"ping", http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, http.StatusOK, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, "/mcp", strings.NewReader(tc.body)))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+
+			var resp struct {
+				Error struct {
+					Code int `json:"code"`
+				} `json:"error"`
+			}
+			if rec.Body.Len() > 0 {
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("decode response: %v", err)
+				}
+			}
+			if resp.Error.Code != tc.wantRPC {
+				t.Fatalf("JSON-RPC error code = %d, want %d", resp.Error.Code, tc.wantRPC)
+			}
+		})
+	}
+}
+
+func TestToolCallResults(t *testing.T) {
+	st := store.New()
+	st.Replace([]*store.Skill{
+		{ID: "public/a", Name: "a", Source: "public", Category: "security"},
+		{ID: "internal/b", Name: "b", Source: "internal", Category: "devops"},
+	}, store.SyncStats{TotalSkills: 2})
+	h := mcp.NewHandler(st)
+
+	cases := []struct {
+		name      string
+		call      string
+		wantError bool
+		wantText  string
+		notText   string
+	}{
+		{"list without arguments", `{"name":"list_skills"}`, false, `"count": 2`, ""},
+		{"list by source", `{"name":"list_skills","arguments":{"source":"internal"}}`, false, "internal/b", "public/a"},
+		{"list by category", `{"name":"list_skills","arguments":{"category":"security"}}`, false, "public/a", "internal/b"},
+		{"list with invalid arguments", `{"name":"list_skills","arguments":[]}`, true, "invalid arguments for list_skills", ""},
+		{"search with invalid arguments", `{"name":"search_skills","arguments":[]}`, true, "invalid arguments for search_skills", ""},
+		{"get without id", `{"name":"get_skill","arguments":{}}`, true, "missing required parameter 'skill_id'", ""},
+		{"get unknown skill", `{"name":"get_skill","arguments":{"skill_id":"x"}}`, true, `skill "x" not found`, ""},
+		{"file without path", `{"name":"get_skill_file","arguments":{"skill_id":"a"}}`, true, "missing required parameters", ""},
+		{"unknown file", `{"name":"get_skill_file","arguments":{"skill_id":"a","path":"x.md"}}`, true, `file "x.md" not found`, ""},
+		{"unknown tool", `{"name":"drop_skills"}`, true, `unknown tool "drop_skills"`, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postRPC(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+tc.call+`}`)
+			var resp struct {
+				Result struct {
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+					IsError bool `json:"isError"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if len(resp.Result.Content) != 1 {
+				t.Fatalf("content = %+v, want one item", resp.Result.Content)
+			}
+			text := resp.Result.Content[0].Text
+			if resp.Result.IsError != tc.wantError || !strings.Contains(text, tc.wantText) {
+				t.Fatalf("isError = %v, text = %q; want isError = %v, text containing %q", resp.Result.IsError, text, tc.wantError, tc.wantText)
+			}
+			if tc.notText != "" && strings.Contains(text, tc.notText) {
+				t.Fatalf("text %q must not contain %q", text, tc.notText)
+			}
+		})
+	}
+}
+
 func postRPC(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
