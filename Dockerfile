@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.27.5-bookworm AS builder
+
+WORKDIR /src
+COPY go.mod ./
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=linux go test -race ./... \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/agent-skills-mcp ./cmd/agent-skills-mcp
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=builder /out/agent-skills-mcp /agent-skills-mcp
+
+EXPOSE 8080
+USER nonroot:nonroot
+
+ENTRYPOINT ["/agent-skills-mcp"]

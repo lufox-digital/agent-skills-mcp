@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+bin/
+coverage.out
+dist/
+README.md
+AGENTS.md
+examples/
+compose.yaml

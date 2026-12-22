@@ -1,0 +1,255 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// MarketplaceConfig describes one Git-backed Agent Skills marketplace catalog.
+type MarketplaceConfig struct {
+	ID       string `json:"id"`       // e.g. "public" or "internal"
+	Platform string `json:"platform"` // "github" or "gitlab"
+	Host     string `json:"host"`     // e.g. "github.com" or "git.example.com"
+	Repo     string `json:"repo"`     // e.g. "org/skills-marketplace"
+	Ref      string `json:"ref"`      // e.g. "main"
+	Token    string `json:"token"`    // Optional for public GitHub, required for private repos
+	Priority int    `json:"priority"` // Higher priority wins on skill name collisions
+}
+
+// Config holds all runtime configuration loaded from environment variables.
+type Config struct {
+	ListenAddr string
+	LogLevel   string
+
+	Marketplaces []MarketplaceConfig
+	AllowedHosts map[string]struct{}
+
+	SyncInterval    time.Duration
+	SyncConcurrency int
+	HTTPTimeout     time.Duration
+	MaxArchiveBytes int64
+	MaxFileBytes    int64
+
+	AuthMode            string // "oidc" (default) or "disabled" (local dev only)
+	OAuthUserInfoURL    string
+	AllowedEmailDomains []string
+	TokenCacheTTL       time.Duration
+
+	GitHubWebhookSecret string
+	GitLabWebhookToken  string
+}
+
+// Load parses configuration from environment variables with secure defaults.
+func Load() (Config, error) {
+	cfg := Config{
+		ListenAddr:          envOrDefault("LISTEN_ADDR", ":8080"),
+		LogLevel:            envOrDefault("LOG_LEVEL", "info"),
+		SyncInterval:        envDuration("SYNC_INTERVAL", 15*time.Minute),
+		SyncConcurrency:     clampInt(envInt("SYNC_CONCURRENCY", 8), 1, 32),
+		HTTPTimeout:         envDuration("HTTP_TIMEOUT", 20*time.Second),
+		MaxArchiveBytes:     int64(clampInt(envInt("MAX_ARCHIVE_MB", 25), 1, 200)) * 1024 * 1024,
+		MaxFileBytes:        int64(clampInt(envInt("MAX_FILE_KB", 512), 16, 4096)) * 1024,
+		AuthMode:            strings.ToLower(envOrDefault("AUTH_MODE", "oidc")),
+		OAuthUserInfoURL:    envOrDefault("OAUTH_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo"),
+		AllowedEmailDomains: splitCSV(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
+		TokenCacheTTL:       envDuration("TOKEN_CACHE_TTL", 5*time.Minute),
+		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
+		GitLabWebhookToken:  os.Getenv("GITLAB_WEBHOOK_TOKEN"),
+		AllowedHosts: map[string]struct{}{
+			"github.com":                {},
+			"api.github.com":            {},
+			"codeload.github.com":       {},
+			"raw.githubusercontent.com": {},
+		},
+	}
+
+	if err := loadMarketplaces(&cfg); err != nil {
+		return cfg, err
+	}
+
+	if err := validateAuth(&cfg); err != nil {
+		return cfg, err
+	}
+
+	return cfg, nil
+}
+
+func loadMarketplaces(cfg *Config) error {
+	if rawJSON := strings.TrimSpace(os.Getenv("MARKETPLACES_JSON")); rawJSON != "" {
+		var mps []MarketplaceConfig
+		if err := json.Unmarshal([]byte(rawJSON), &mps); err != nil {
+			return fmt.Errorf("invalid MARKETPLACES_JSON: %w", err)
+		}
+
+		for i := range mps {
+			mp := normalizeMarketplace(mps[i])
+			if mp.ID == "" || mp.Repo == "" || mp.Host == "" {
+				return fmt.Errorf("MARKETPLACES_JSON[%d] requires id, host, and repo", i)
+			}
+
+			if mp.Platform != "github" && mp.Platform != "gitlab" {
+				return fmt.Errorf("MARKETPLACES_JSON[%d] has unsupported platform %q", i, mp.Platform)
+			}
+
+			cfg.AllowedHosts[strings.ToLower(mp.Host)] = struct{}{}
+			cfg.Marketplaces = append(cfg.Marketplaces, mp)
+		}
+	} else {
+		if repo := strings.TrimSpace(os.Getenv("PUBLIC_MARKETPLACE_REPO")); repo != "" {
+			cfg.Marketplaces = append(cfg.Marketplaces, MarketplaceConfig{
+				ID:       "public",
+				Platform: "github",
+				Host:     "github.com",
+				Repo:     strings.Trim(repo, "/"),
+				Ref:      envOrDefault("PUBLIC_MARKETPLACE_REF", "main"),
+				Token:    os.Getenv("GITHUB_TOKEN"),
+				Priority: 10,
+			})
+		}
+
+		host := cleanHost(os.Getenv("INTERNAL_GITLAB_HOST"))
+		repo := strings.TrimSpace(os.Getenv("INTERNAL_MARKETPLACE_REPO"))
+		if host != "" && repo != "" {
+			cfg.AllowedHosts[strings.ToLower(host)] = struct{}{}
+			cfg.Marketplaces = append(cfg.Marketplaces, MarketplaceConfig{
+				ID:       "internal",
+				Platform: "gitlab",
+				Host:     host,
+				Repo:     strings.Trim(repo, "/"),
+				Ref:      envOrDefault("INTERNAL_MARKETPLACE_REF", "main"),
+				Token:    os.Getenv("GITLAB_TOKEN"),
+				Priority: 100,
+			})
+		}
+	}
+
+	if len(cfg.Marketplaces) == 0 {
+		return errors.New("at least one marketplace must be configured via " +
+			"MARKETPLACES_JSON or PUBLIC_MARKETPLACE_REPO / INTERNAL_MARKETPLACE_REPO")
+	}
+
+	return nil
+}
+
+func normalizeMarketplace(mp MarketplaceConfig) MarketplaceConfig {
+	mp.ID = strings.ToLower(strings.TrimSpace(mp.ID))
+	mp.Platform = strings.ToLower(strings.TrimSpace(mp.Platform))
+	mp.Host = cleanHost(mp.Host)
+	mp.Repo = strings.Trim(strings.TrimSpace(mp.Repo), "/")
+	mp.Ref = strings.TrimSpace(mp.Ref)
+
+	if mp.Ref == "" {
+		mp.Ref = "main"
+	}
+
+	if mp.Platform == "github" && mp.Host == "" {
+		mp.Host = "github.com"
+	}
+
+	if mp.Token == "" {
+		switch mp.Platform {
+		case "github":
+			mp.Token = os.Getenv("GITHUB_TOKEN")
+		case "gitlab":
+			mp.Token = os.Getenv("GITLAB_TOKEN")
+		}
+	}
+
+	return mp
+}
+
+func validateAuth(cfg *Config) error {
+	switch cfg.AuthMode {
+	case "oidc":
+		u, err := url.Parse(cfg.OAuthUserInfoURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("OAUTH_USERINFO_URL must be a valid https URL, got %q", cfg.OAuthUserInfoURL)
+		}
+
+		if len(cfg.AllowedEmailDomains) == 0 {
+			return errors.New("ALLOWED_EMAIL_DOMAINS must not be empty when AUTH_MODE=oidc")
+		}
+
+		return nil
+	case "disabled":
+		return nil
+	default:
+		return fmt.Errorf("unsupported AUTH_MODE %q (expected 'oidc' or 'disabled')", cfg.AuthMode)
+	}
+}
+
+func cleanHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	h = strings.TrimPrefix(h, "https://")
+	h = strings.TrimPrefix(h, "http://")
+
+	return strings.Trim(h, "/")
+}
+
+func envOrDefault(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+
+	return n
+}
+
+func clampInt(v, minVal, maxVal int) int {
+	if v < minVal {
+		return minVal
+	}
+
+	if v > maxVal {
+		return maxVal
+	}
+
+	return v
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+
+	return d
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+
+	for _, p := range parts {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+
+	return out
+}
