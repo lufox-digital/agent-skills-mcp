@@ -8,12 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/synctest"
-	"time"
 
-	"github.com/lufox-digital/agent-skills-mcp/internal/auth"
 	"github.com/lufox-digital/agent-skills-mcp/internal/config"
 	"github.com/lufox-digital/agent-skills-mcp/internal/store"
 	mpsync "github.com/lufox-digital/agent-skills-mcp/internal/sync"
@@ -27,9 +26,8 @@ func newTestMux(t *testing.T, cfg config.Config) (http.Handler, *store.Store) {
 	logger := slog.New(slog.DiscardHandler)
 	st := store.New()
 	syncer := mpsync.New(cfg, st, logger)
-	verifier := auth.NewVerifier(cfg.AuthMode, "https://oidc.invalid/userinfo", []string{"example.com"}, time.Minute, time.Second)
 
-	return buildMux(t.Context(), cfg, st, syncer, verifier, logger), st
+	return buildMux(t.Context(), cfg, st, syncer, logger), st
 }
 
 func serve(h http.Handler, method, target, body string, header map[string]string) *httptest.ResponseRecorder {
@@ -91,6 +89,33 @@ func TestMCPEndpointAuthentication(t *testing.T) {
 	open, _ := newTestMux(t, config.Config{AuthMode: "disabled"})
 	if rec := serve(open, http.MethodPost, "/mcp", ping, nil); rec.Code != http.StatusOK {
 		t.Fatalf("disabled mode = %d, want 200", rec.Code)
+	}
+}
+
+func TestSignInDiscovery(t *testing.T) {
+	publicURL := &url.URL{Scheme: "https", Host: "skills.example.com", Path: "/mcp"}
+	const metadataPath = "/.well-known/oauth-protected-resource/mcp"
+
+	h, _ := newTestMux(t, config.Config{AuthMode: "oidc", PublicURL: publicURL, OAuthIssuerURL: "https://login.example.com"})
+	challenge := serve(h, http.MethodPost, "/mcp", "{}", nil).Header().Get("WWW-Authenticate")
+	if !strings.Contains(challenge, `resource_metadata="https://skills.example.com`+metadataPath+`"`) {
+		t.Fatalf("WWW-Authenticate = %q", challenge)
+	}
+	for _, target := range []string{metadataPath, "/.well-known/oauth-protected-resource"} {
+		rec := serve(h, http.MethodGet, target, "", nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"authorization_servers":["https://login.example.com"]`) {
+			t.Errorf("GET %s = %d %s", target, rec.Code, rec.Body)
+		}
+	}
+
+	for name, cfg := range map[string]config.Config{
+		"without public URL":     {AuthMode: "oidc"},
+		"without authentication": {AuthMode: "disabled", PublicURL: publicURL},
+	} {
+		h, _ := newTestMux(t, cfg)
+		if rec := serve(h, http.MethodGet, metadataPath, "", nil); rec.Code != http.StatusNotFound {
+			t.Errorf("%s: GET %s = %d, want 404", name, metadataPath, rec.Code)
+		}
 	}
 }
 

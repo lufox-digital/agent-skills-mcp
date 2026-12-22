@@ -42,10 +42,17 @@ type Config struct {
 	AllowedEmailDomains []string
 	TokenCacheTTL       time.Duration
 	AllowedOrigins      []string // browser origins accepted at /mcp
+	PublicURL           *url.URL // address of the MCP endpoint as clients enter it
+	OAuthIssuerURL      string   // authorization server announced to clients
 
 	GitHubWebhookSecret string
 	GitLabWebhookToken  string
 }
+
+const (
+	googleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
+	googleIssuerURL   = "https://accounts.google.com"
+)
 
 // Load parses configuration from environment variables with secure defaults.
 func Load() (Config, error) {
@@ -57,7 +64,8 @@ func Load() (Config, error) {
 		MaxArchiveBytes:     int64(clampInt(envInt("MAX_ARCHIVE_MB", 25), 1, 200)) * 1024 * 1024,
 		MaxFileBytes:        int64(clampInt(envInt("MAX_FILE_KB", 512), 16, 4096)) * 1024,
 		AuthMode:            strings.ToLower(envOrDefault("AUTH_MODE", "oidc")),
-		OAuthUserInfoURL:    envOrDefault("OAUTH_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo"),
+		OAuthUserInfoURL:    envOrDefault("OAUTH_USERINFO_URL", googleUserInfoURL),
+		OAuthIssuerURL:      strings.TrimSpace(os.Getenv("OAUTH_ISSUER_URL")),
 		AllowedEmailDomains: splitCSV(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
 		TokenCacheTTL:       envDuration("TOKEN_CACHE_TTL", 5*time.Minute),
 		AllowedOrigins:      splitCSV(os.Getenv("ALLOWED_ORIGINS")),
@@ -216,12 +224,48 @@ func validateAuth(cfg *Config) error {
 			return errors.New("ALLOWED_EMAIL_DOMAINS must not be empty when AUTH_MODE=oidc")
 		}
 
-		return nil
+		return validateDiscovery(cfg)
 	case "disabled":
 		return nil
 	default:
 		return fmt.Errorf("unsupported AUTH_MODE %q (expected 'oidc' or 'disabled')", cfg.AuthMode)
 	}
+}
+
+// validateDiscovery checks the settings that clients use to find the sign-in page.
+// Both URLs are published unchanged, because clients compare them as strings.
+func validateDiscovery(cfg *Config) error {
+	if cfg.OAuthIssuerURL == "" && cfg.OAuthUserInfoURL == googleUserInfoURL {
+		cfg.OAuthIssuerURL = googleIssuerURL
+	}
+
+	raw := strings.TrimSpace(os.Getenv("MCP_PUBLIC_URL"))
+	if raw == "" {
+		return nil
+	}
+
+	publicURL, ok := parsePlainHTTPSURL(raw)
+	if !ok {
+		return fmt.Errorf("MCP_PUBLIC_URL must be an https URL without query or fragment, got %q", raw)
+	}
+
+	if _, ok := parsePlainHTTPSURL(cfg.OAuthIssuerURL); !ok {
+		return fmt.Errorf("OAUTH_ISSUER_URL must be an https URL when MCP_PUBLIC_URL is set, got %q", cfg.OAuthIssuerURL)
+	}
+
+	cfg.PublicURL = publicURL
+
+	return nil
+}
+
+// parsePlainHTTPSURL accepts only URLs that stay the same when they are parsed and printed.
+func parsePlainHTTPSURL(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || strings.ContainsAny(raw, "?#") || u.String() != raw {
+		return nil, false
+	}
+
+	return u, true
 }
 
 func cleanHost(raw string) string {

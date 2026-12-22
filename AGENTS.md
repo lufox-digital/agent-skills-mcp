@@ -8,11 +8,11 @@
 
 | Path | Responsibility |
 | :--- | :--- |
-| `cmd/agent-skills-mcp/main.go` | HTTP server wiring (`/mcp`, `/healthz`, `/webhooks/github`, `/webhooks/gitlab`), signal handling, graceful shutdown |
+| `cmd/agent-skills-mcp/main.go` | HTTP server wiring (`/mcp`, `/healthz`, `/.well-known/oauth-protected-resource`, `/webhooks/github`, `/webhooks/gitlab`), signal handling, graceful shutdown |
 | `internal/config/` | Environment configuration parsing, marketplace definitions, strict startup validation |
 | `internal/store/` | Lock-free atomic snapshot (`atomic.Pointer`), weighted token search, priority override resolution, path traversal guard |
 | `internal/sync/` | Concurrent HTTPS tarball fetcher (no `git` binary, host allowlist against SSRF, tar-bomb limits), `marketplace.json` resolver, YAML frontmatter parser |
-| `internal/auth/` | OAuth 2.0 Bearer validation against an OIDC UserInfo endpoint, verified-email & domain allowlist, SHA-256 TTL token cache |
+| `internal/auth/` | OAuth 2.0 Bearer validation against an OIDC UserInfo endpoint, verified-email & domain allowlist, SHA-256 TTL token cache, protected resource metadata (RFC 9728) for client sign-in |
 | `internal/mcp/` | Stateless MCP StreamableHTTP (`2025-03-26`) JSON-RPC 2.0 handler exposing `search_skills`, `list_skills`, `get_skill`, `get_skill_file` |
 
 ## Engineering Rules

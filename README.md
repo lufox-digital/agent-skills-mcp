@@ -56,6 +56,7 @@ curl -s http://127.0.0.1:8080/healthz
 
 Expose the service over **HTTPS (port 443)** via your reverse proxy (Caddy, Traefik, Nginx, or Cloud Run):
 * `POST https://skills-mcp.example.com/mcp` — StreamableHTTP MCP endpoint
+* `GET https://skills-mcp.example.com/.well-known/oauth-protected-resource/mcp` — Sign-in metadata for Claude and ChatGPT (when `MCP_PUBLIC_URL` is set)
 * `POST https://skills-mcp.example.com/webhooks/github` — Optional GitHub push webhook (`X-Hub-Signature-256`)
 * `POST https://skills-mcp.example.com/webhooks/gitlab` — Optional GitLab push webhook (`X-Gitlab-Token`)
 
@@ -96,6 +97,22 @@ For **Google Workspace OIDC** (recommended when your users sign in with Google W
 
 Upload `examples/skills-router-SKILL.md` once under **Customize → Skills → Upload skill** in `https://enterprise.gemini.google.com/` and share it with your organization so Gemini reliably checks your MCP server before domain-specific tasks.
 
+## Connecting to Claude and ChatGPT
+
+Both clients read the authorization server from the server's [protected resource metadata](https://www.rfc-editor.org/rfc/rfc9728). The clients connect from the internet, so `/mcp` and `/.well-known/oauth-protected-resource` must be publicly reachable through the reverse proxy.
+
+1. Set the address of the MCP endpoint exactly as users enter it:
+   ```env
+   MCP_PUBLIC_URL=https://skills-mcp.example.com/mcp
+   # Only for providers other than Google, together with OAUTH_USERINFO_URL:
+   # OAUTH_ISSUER_URL=https://git.example.com
+   ```
+2. Create an OAuth client with the scopes `openid email`, as described for Gemini Enterprise. Add these redirect URIs:
+   * **Claude:** `https://claude.ai/api/mcp/auth_callback`
+   * **ChatGPT:** the redirect URI that ChatGPT shows on the management page of the MCP server
+3. Add the server URL as a custom connector and enter the client ID and secret. Do not choose automatic registration: Google does not offer it, and GitLab grants automatically registered clients only the `mcp` scope, which does not include the email address.
+4. Sign in with one account and call `list_skills` before you roll the connector out.
+
 ## Configuration Reference
 
 | Variable | Default | Description |
@@ -117,6 +134,8 @@ Upload `examples/skills-router-SKILL.md` once under **Customize → Skills → U
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `AUTH_MODE` | `oidc` | `oidc` (required in production) or `disabled` (local dev only) |
 | `OAUTH_USERINFO_URL` | `https://openidconnect.googleapis.com/v1/userinfo` | HTTPS OIDC UserInfo endpoint for Bearer verification |
+| `MCP_PUBLIC_URL` | *(empty)* | Public HTTPS URL of the MCP endpoint, including `/mcp`. Enables the sign-in metadata for Claude and ChatGPT |
+| `OAUTH_ISSUER_URL` | `https://accounts.google.com` with the default `OAUTH_USERINFO_URL` | Issuer URL of the authorization server, exactly as its own metadata states it. Required for other providers when `MCP_PUBLIC_URL` is set |
 | `ALLOWED_EMAIL_DOMAINS` | *(required in `oidc` mode)* | Comma-separated allowlist of verified email domains |
 | `TOKEN_CACHE_TTL` | `5m` | TTL for hashed (`SHA-256`) valid token cache entries |
 | `ALLOWED_ORIGINS` | *(empty)* | Comma-separated browser origins accepted at `/mcp` (e.g. `https://app.example.com`); a request with any other `Origin` header gets HTTP 403. The server sends no CORS headers; add them in the reverse proxy for cross-origin browser clients |

@@ -50,15 +50,7 @@ func main() {
 	syncer.SyncOnce(ctx)
 	go syncer.RunPeriodic(ctx)
 
-	verifier := auth.NewVerifier(
-		cfg.AuthMode,
-		cfg.OAuthUserInfoURL,
-		cfg.AllowedEmailDomains,
-		cfg.TokenCacheTTL,
-		cfg.HTTPTimeout,
-	)
-
-	mux := buildMux(ctx, cfg, st, syncer, verifier, logger)
+	mux := buildMux(ctx, cfg, st, syncer, logger)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -94,11 +86,28 @@ func buildMux(
 	cfg config.Config,
 	st *store.Store,
 	syncer *mpsync.Syncer,
-	verifier *auth.Verifier,
 	logger *slog.Logger,
 ) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", requireAllowedOrigin(cfg.AllowedOrigins, verifier.Middleware(mcp.NewHandler(st))))
+	opts := auth.Options{
+		Mode:           cfg.AuthMode,
+		UserInfoURL:    cfg.OAuthUserInfoURL,
+		AllowedDomains: cfg.AllowedEmailDomains,
+		TTL:            cfg.TokenCacheTTL,
+		HTTPTimeout:    cfg.HTTPTimeout,
+		Logger:         logger,
+	}
+
+	if cfg.AuthMode == "oidc" && cfg.PublicURL != nil {
+		metadata := auth.NewResourceMetadata(cfg.PublicURL, cfg.OAuthIssuerURL)
+		opts.Metadata = metadata
+		mux.Handle(auth.MetadataPath, metadata)
+		mux.Handle(auth.MetadataPath+"/", metadata)
+		logger.Info("announcing sign-in to MCP clients", "metadata_url", metadata.URL(), "issuer", cfg.OAuthIssuerURL)
+	}
+
+	verifier := auth.NewVerifier(opts)
+	mux.Handle("/mcp", requireAllowedOrigin(cfg.AllowedOrigins, logger, verifier.Middleware(mcp.NewHandler(st))))
 	mux.HandleFunc("/healthz", healthHandler(st))
 
 	if cfg.GitHubWebhookSecret != "" {
@@ -116,10 +125,11 @@ func buildMux(
 
 // requireAllowedOrigin rejects browser requests from unknown origins, which the MCP
 // specification demands against DNS rebinding. Other clients send no Origin header.
-func requireAllowedOrigin(allowed []string, next http.Handler) http.Handler {
+func requireAllowedOrigin(allowed []string, logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" && !slices.Contains(allowed, strings.ToLower(origin)) {
+			logger.Warn("rejected request from an origin outside ALLOWED_ORIGINS", "origin", origin)
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 
 			return

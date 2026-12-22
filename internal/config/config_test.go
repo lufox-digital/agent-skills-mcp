@@ -160,3 +160,52 @@ func TestLoadUsesGitLabTokenForOneHostOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadSignInDiscovery(t *testing.T) {
+	const gitlabUserInfo = "https://git.example.com/oauth/userinfo"
+
+	cases := []struct {
+		name, publicURL, userInfo, issuer string
+		wantIssuer, wantErr               string
+	}{
+		{"google by default", "https://skills.example.com/mcp", "", "", "https://accounts.google.com", ""},
+		{"other provider", "https://skills.example.com/mcp", gitlabUserInfo, "https://git.example.com", "https://git.example.com", ""},
+		{"other provider without issuer", "https://skills.example.com/mcp", gitlabUserInfo, "", "", "OAUTH_ISSUER_URL"},
+		{"discovery not configured", "", gitlabUserInfo, "", "", ""},
+		{"plain http", "http://skills.example.com/mcp", "", "", "", "MCP_PUBLIC_URL"},
+		{"query", "https://skills.example.com/mcp?a=b", "", "", "", "MCP_PUBLIC_URL"},
+		{"quote", `https://skills.example.com/m"cp`, "", "", "", "MCP_PUBLIC_URL"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MARKETPLACES_JSON", "")
+			t.Setenv("PUBLIC_MARKETPLACE_REPO", "org/repo")
+			t.Setenv("AUTH_MODE", "oidc")
+			t.Setenv("ALLOWED_EMAIL_DOMAINS", "example.com")
+			t.Setenv("MCP_PUBLIC_URL", tc.publicURL)
+			t.Setenv("OAUTH_USERINFO_URL", tc.userInfo)
+			t.Setenv("OAUTH_ISSUER_URL", tc.issuer)
+
+			cfg, err := config.Load()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want one naming %s", err, tc.wantErr)
+				}
+
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() unexpected error: %v", err)
+			}
+
+			got := ""
+			if cfg.PublicURL != nil {
+				got = cfg.PublicURL.String()
+			}
+			if got != tc.publicURL || cfg.OAuthIssuerURL != tc.wantIssuer {
+				t.Fatalf("public URL %q, issuer %q; want %q, %q", got, cfg.OAuthIssuerURL, tc.publicURL, tc.wantIssuer)
+			}
+		})
+	}
+}

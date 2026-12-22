@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,6 +25,20 @@ type cachedEntry struct {
 	expiresAt time.Time
 }
 
+// errUnavailable marks failures of the UserInfo endpoint that say nothing about the token.
+var errUnavailable = errors.New("oidc userinfo endpoint unavailable")
+
+// Options configures a Verifier.
+type Options struct {
+	Mode           string // "oidc" or "disabled"
+	UserInfoURL    string
+	AllowedDomains []string
+	TTL            time.Duration
+	HTTPTimeout    time.Duration
+	Metadata       *ResourceMetadata // nil when sign-in discovery is not configured
+	Logger         *slog.Logger
+}
+
 // Verifier validates OAuth 2.0 Bearer tokens against an OIDC UserInfo endpoint
 // and enforces an email domain allowlist.
 type Verifier struct {
@@ -32,16 +47,18 @@ type Verifier struct {
 	allowedDomains map[string]struct{}
 	ttl            time.Duration
 	client         *http.Client
+	metadata       *ResourceMetadata
+	logger         *slog.Logger
 
 	mu    sync.RWMutex
 	cache map[[32]byte]cachedEntry
 }
 
 // NewVerifier creates an OAuth Bearer token verifier.
-func NewVerifier(mode, userInfoURL string, allowedDomains []string, ttl, httpTimeout time.Duration) *Verifier {
-	doms := make(map[string]struct{}, len(allowedDomains))
+func NewVerifier(opts Options) *Verifier {
+	doms := make(map[string]struct{}, len(opts.AllowedDomains))
 
-	for _, d := range allowedDomains {
+	for _, d := range opts.AllowedDomains {
 		d = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(d), "@"))
 		if d != "" {
 			doms[d] = struct{}{}
@@ -49,11 +66,13 @@ func NewVerifier(mode, userInfoURL string, allowedDomains []string, ttl, httpTim
 	}
 
 	return &Verifier{
-		mode:           mode,
-		userInfoURL:    userInfoURL,
+		mode:           opts.Mode,
+		userInfoURL:    opts.UserInfoURL,
 		allowedDomains: doms,
-		ttl:            ttl,
-		client:         &http.Client{Timeout: httpTimeout},
+		ttl:            opts.TTL,
+		client:         &http.Client{Timeout: opts.HTTPTimeout},
+		metadata:       opts.Metadata,
+		logger:         opts.Logger,
 		cache:          make(map[[32]byte]cachedEntry),
 	}
 }
@@ -69,14 +88,23 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 
 		token, ok := extractBearer(r.Header.Get("Authorization"))
 		if !ok {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="agent-skills-mcp"`)
+			w.Header().Set("WWW-Authenticate", v.challenge(`realm="agent-skills-mcp"`))
 			http.Error(w, "missing or invalid Authorization header", http.StatusUnauthorized)
 
 			return
 		}
 
 		if _, err := v.Verify(r.Context(), token); err != nil {
-			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			v.logger.Warn("authentication failed", "error", err)
+
+			// A 401 makes clients start a new sign-in, which cannot help here.
+			if errors.Is(err, errUnavailable) {
+				http.Error(w, "authentication service unavailable", http.StatusServiceUnavailable)
+
+				return
+			}
+
+			w.Header().Set("WWW-Authenticate", v.challenge(`error="invalid_token"`))
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 
 			return
@@ -84,6 +112,15 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// challenge builds a WWW-Authenticate value that points clients to the sign-in metadata.
+func (v *Verifier) challenge(params string) string {
+	if v.metadata == nil {
+		return "Bearer " + params
+	}
+
+	return fmt.Sprintf(`Bearer %s, resource_metadata=%q, scope=%q`, params, v.metadata.URL(), strings.Join(scopes, " "))
 }
 
 // Verify checks the SHA-256 token cache first, then validates the token via the OIDC UserInfo endpoint.
@@ -108,9 +145,13 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 
 	resp, err := v.client.Do(req) //nolint:gosec // URL is validated as https in config.Load
 	if err != nil {
-		return Identity{}, fmt.Errorf("oidc userinfo request failed: %w", err)
+		return Identity{}, fmt.Errorf("%w: %w", errUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests {
+		return Identity{}, fmt.Errorf("%w: HTTP %d", errUnavailable, resp.StatusCode)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return Identity{}, fmt.Errorf("oidc userinfo returned HTTP %d", resp.StatusCode)
