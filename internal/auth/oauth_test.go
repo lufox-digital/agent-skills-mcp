@@ -123,6 +123,7 @@ func TestMiddlewareFailureResponses(t *testing.T) {
 				if tc.upstream == -1 {
 					w.Header().Set("Content-Length", "100")
 					_, _ = w.Write([]byte("{"))
+					_ = http.NewResponseController(w).Flush()
 				}
 				if tc.upstream <= 0 {
 					panic(http.ErrAbortHandler)
