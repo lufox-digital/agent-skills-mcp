@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,13 +26,16 @@ import (
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	level := new(slog.LevelVar)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+
+	level.Set(cfg.LogLevel)
 
 	if cfg.AuthMode == "disabled" {
 		logger.Warn("AUTH_MODE=disabled; do NOT use this in production")
@@ -94,7 +98,7 @@ func buildMux(
 	logger *slog.Logger,
 ) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", verifier.Middleware(mcp.NewHandler(st)))
+	mux.Handle("/mcp", requireAllowedOrigin(cfg.AllowedOrigins, verifier.Middleware(mcp.NewHandler(st))))
 	mux.HandleFunc("/healthz", healthHandler(st))
 
 	if cfg.GitHubWebhookSecret != "" {
@@ -108,6 +112,21 @@ func buildMux(
 	}
 
 	return mux
+}
+
+// requireAllowedOrigin rejects browser requests from unknown origins, which the MCP
+// specification demands against DNS rebinding. Other clients send no Origin header.
+func requireAllowedOrigin(allowed []string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && !slices.Contains(allowed, strings.ToLower(origin)) {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 func healthHandler(st *store.Store) http.HandlerFunc {
@@ -128,6 +147,7 @@ func healthHandler(st *store.Store) http.HandlerFunc {
 				"total_skills": stats.TotalSkills,
 				"by_source":    stats.BySource,
 				"last_sync_at": stats.LastSyncAt,
+				"sync_errors":  len(stats.Errors),
 			})
 		}
 	}

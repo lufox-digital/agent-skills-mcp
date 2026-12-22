@@ -52,19 +52,24 @@ func sign(secret, body string) string {
 
 func TestHealthz(t *testing.T) {
 	h, st := newTestMux(t, config.Config{AuthMode: "oidc"})
-	st.Replace(nil, store.SyncStats{TotalSkills: 3, BySource: map[string]int{"public": 3}})
+	st.Replace(nil, store.SyncStats{TotalSkills: 3, BySource: map[string]int{"public": 3}, Errors: []string{"internal detail"}})
 
 	rec := serve(h, http.MethodGet, "/healthz", "", nil)
 	var got struct {
 		Status      string         `json:"status"`
 		TotalSkills int            `json:"total_skills"`
 		BySource    map[string]int `json:"by_source"`
+		SyncErrors  int            `json:"sync_errors"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
 	if rec.Code != http.StatusOK || got.Status != "ok" || got.TotalSkills != 3 || got.BySource["public"] != 3 {
 		t.Fatalf("GET /healthz = %d %+v", rec.Code, got)
+	}
+
+	if got.SyncErrors != 1 || strings.Contains(rec.Body.String(), "internal detail") {
+		t.Fatalf("body = %s, want the number of sync errors without their text", rec.Body)
 	}
 
 	if rec := serve(h, http.MethodHead, "/healthz", "", nil); rec.Code != http.StatusOK || rec.Body.Len() != 0 {
@@ -86,6 +91,27 @@ func TestMCPEndpointAuthentication(t *testing.T) {
 	open, _ := newTestMux(t, config.Config{AuthMode: "disabled"})
 	if rec := serve(open, http.MethodPost, "/mcp", ping, nil); rec.Code != http.StatusOK {
 		t.Fatalf("disabled mode = %d, want 200", rec.Code)
+	}
+}
+
+func TestMCPEndpointOrigin(t *testing.T) {
+	h, _ := newTestMux(t, config.Config{AuthMode: "disabled", AllowedOrigins: []string{"https://app.example.com"}})
+
+	for origin, want := range map[string]int{
+		"":                         http.StatusOK,
+		"https://app.example.com":  http.StatusOK,
+		"https://App.Example.com":  http.StatusOK,
+		"https://evil.example.net": http.StatusForbidden,
+		"http://app.example.com":   http.StatusForbidden,
+		"null":                     http.StatusForbidden,
+	} {
+		header := map[string]string{}
+		if origin != "" {
+			header["Origin"] = origin
+		}
+		if rec := serve(h, http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, header); rec.Code != want {
+			t.Errorf("Origin %q = %d, want %d", origin, rec.Code, want)
+		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"strconv"
@@ -25,7 +26,7 @@ type MarketplaceConfig struct {
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
 	ListenAddr string
-	LogLevel   string
+	LogLevel   slog.Level
 
 	Marketplaces []MarketplaceConfig
 	AllowedHosts map[string]struct{}
@@ -40,6 +41,7 @@ type Config struct {
 	OAuthUserInfoURL    string
 	AllowedEmailDomains []string
 	TokenCacheTTL       time.Duration
+	AllowedOrigins      []string // browser origins accepted at /mcp
 
 	GitHubWebhookSecret string
 	GitLabWebhookToken  string
@@ -49,7 +51,6 @@ type Config struct {
 func Load() (Config, error) {
 	cfg := Config{
 		ListenAddr:          envOrDefault("LISTEN_ADDR", ":8080"),
-		LogLevel:            envOrDefault("LOG_LEVEL", "info"),
 		SyncInterval:        envDuration("SYNC_INTERVAL", 15*time.Minute),
 		SyncConcurrency:     clampInt(envInt("SYNC_CONCURRENCY", 8), 1, 32),
 		HTTPTimeout:         envDuration("HTTP_TIMEOUT", 20*time.Second),
@@ -59,6 +60,7 @@ func Load() (Config, error) {
 		OAuthUserInfoURL:    envOrDefault("OAUTH_USERINFO_URL", "https://openidconnect.googleapis.com/v1/userinfo"),
 		AllowedEmailDomains: splitCSV(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
 		TokenCacheTTL:       envDuration("TOKEN_CACHE_TTL", 5*time.Minute),
+		AllowedOrigins:      splitCSV(os.Getenv("ALLOWED_ORIGINS")),
 		GitHubWebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		GitLabWebhookToken:  os.Getenv("GITLAB_WEBHOOK_TOKEN"),
 		AllowedHosts: map[string]struct{}{
@@ -67,6 +69,10 @@ func Load() (Config, error) {
 			"codeload.github.com":       {},
 			"raw.githubusercontent.com": {},
 		},
+	}
+
+	if err := cfg.LogLevel.UnmarshalText([]byte(envOrDefault("LOG_LEVEL", "info"))); err != nil {
+		return cfg, fmt.Errorf("invalid LOG_LEVEL: %w", err)
 	}
 
 	if err := loadMarketplaces(&cfg); err != nil {
@@ -87,6 +93,8 @@ func loadMarketplaces(cfg *Config) error {
 			return fmt.Errorf("invalid MARKETPLACES_JSON: %w", err)
 		}
 
+		seen := make(map[string]struct{}, len(mps))
+
 		for i := range mps {
 			mp := normalizeMarketplace(mps[i])
 			if mp.ID == "" || mp.Repo == "" || mp.Host == "" {
@@ -97,6 +105,17 @@ func loadMarketplaces(cfg *Config) error {
 				return fmt.Errorf("MARKETPLACES_JSON[%d] has unsupported platform %q", i, mp.Platform)
 			}
 
+			// Archives of the github platform always come from api.github.com, so a
+			// token for another host must not be sent there.
+			if mp.Platform == "github" && !strings.EqualFold(mp.Host, "github.com") {
+				return fmt.Errorf("MARKETPLACES_JSON[%d]: platform github supports only host github.com, got %q", i, mp.Host)
+			}
+
+			if _, dup := seen[mp.ID]; dup {
+				return fmt.Errorf("MARKETPLACES_JSON[%d] repeats id %q", i, mp.ID)
+			}
+
+			seen[mp.ID] = struct{}{}
 			cfg.AllowedHosts[strings.ToLower(mp.Host)] = struct{}{}
 			cfg.Marketplaces = append(cfg.Marketplaces, mp)
 		}

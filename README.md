@@ -27,6 +27,8 @@ Plugin sources inside `marketplace.json` can be:
 
 Multi-skill repositories (multiple `SKILL.md` files per repository) are discovered recursively.
 
+When a download fails temporarily, the affected skills stay available in their last fetched version, and `/healthz` reports the number of failures as `sync_errors`. A repository that answers HTTP 404 or 410 is removed from the index. If a sync would leave the index empty, the previous index stays in place.
+
 ## Exposed MCP Tools (Read-Only)
 
 | Tool | Description |
@@ -100,17 +102,22 @@ Upload `examples/skills-router-SKILL.md` once under **Customize → Skills → U
 | `MARKETPLACES_JSON` | *(empty)* | Optional JSON array of marketplace definitions (overrides `PUBLIC_*`/`INTERNAL_*`) |
 | `PUBLIC_MARKETPLACE_REPO` | *(empty)* | GitHub `owner/repo` for the `public` marketplace |
 | `PUBLIC_MARKETPLACE_REF` | `main` | Branch or tag for the `public` marketplace |
-| `GITHUB_TOKEN` | *(empty)* | Optional read-only GitHub PAT (avoids 60 req/h unauthenticated API limit) |
+| `GITHUB_TOKEN` | *(empty)* | Read-only GitHub PAT, required for private repositories; without it, public archives are downloaded from `github.com` outside the API |
 | `INTERNAL_GITLAB_HOST` | *(empty)* | GitLab hostname (e.g. `git.example.com`) |
 | `INTERNAL_MARKETPLACE_REPO` | *(empty)* | GitLab `group/project` for the `internal` marketplace |
 | `INTERNAL_MARKETPLACE_REF` | `main` | Branch or tag for the `internal` marketplace |
 | `GITLAB_TOKEN` | *(empty)* | Read-only GitLab token (`read_api` scope) |
 | `SYNC_INTERVAL` | `15m` | Periodic fallback sync interval |
 | `SYNC_CONCURRENCY` | `8` | Max parallel repository tarball fetches (1–32) |
+| `HTTP_TIMEOUT` | `20s` | Timeout for each archive download and UserInfo request |
+| `MAX_ARCHIVE_MB` | `25` | Max compressed archive size in MiB (1–200) |
+| `MAX_FILE_KB` | `512` | Larger files in an archive are skipped, in KiB (16–4096) |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `AUTH_MODE` | `oidc` | `oidc` (required in production) or `disabled` (local dev only) |
 | `OAUTH_USERINFO_URL` | `https://openidconnect.googleapis.com/v1/userinfo` | HTTPS OIDC UserInfo endpoint for Bearer verification |
 | `ALLOWED_EMAIL_DOMAINS` | *(required in `oidc` mode)* | Comma-separated allowlist of verified email domains |
 | `TOKEN_CACHE_TTL` | `5m` | TTL for hashed (`SHA-256`) valid token cache entries |
+| `ALLOWED_ORIGINS` | *(empty)* | Comma-separated browser origins accepted at `/mcp` (e.g. `https://app.example.com`); a request with any other `Origin` header gets HTTP 403. The server sends no CORS headers; add them in the reverse proxy for cross-origin browser clients |
 | `GITHUB_WEBHOOK_SECRET` | *(empty)* | HMAC-SHA256 secret for `/webhooks/github` |
 | `GITLAB_WEBHOOK_TOKEN` | *(empty)* | Secret token for `/webhooks/gitlab` |
 

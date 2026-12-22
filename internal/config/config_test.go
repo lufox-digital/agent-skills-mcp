@@ -1,6 +1,9 @@
 package config_test
 
 import (
+	"log/slog"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/lufox-digital/agent-skills-mcp/internal/config"
@@ -63,5 +66,50 @@ func TestLoadRejectsOIDCWithoutDomains(t *testing.T) {
 
 	if _, err := config.Load(); err == nil {
 		t.Fatal("expected error when AUTH_MODE=oidc and ALLOWED_EMAIL_DOMAINS is empty")
+	}
+}
+
+func TestLoadRejectsInvalidMarketplacesJSON(t *testing.T) {
+	cases := []struct{ name, json, wantErr string }{
+		{"syntax", "[", "invalid MARKETPLACES_JSON"},
+		{"missing repo", `[{"id":"a","platform":"github"}]`, "requires id, host, and repo"},
+		{"unknown platform", `[{"id":"a","platform":"svn","host":"h","repo":"r"}]`, "unsupported platform"},
+		{"github on another host", `[{"id":"a","platform":"github","host":"ghe.example.com","repo":"o/r"}]`, "supports only host github.com"},
+		{"repeated id", `[{"id":"a","platform":"github","repo":"o/r"},{"id":"A","platform":"github","repo":"o/s"}]`, `repeats id "a"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MARKETPLACES_JSON", tc.json)
+			t.Setenv("AUTH_MODE", "disabled")
+
+			if _, err := config.Load(); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadLogLevelAndOrigins(t *testing.T) {
+	t.Setenv("MARKETPLACES_JSON", "")
+	t.Setenv("PUBLIC_MARKETPLACE_REPO", "org/repo")
+	t.Setenv("AUTH_MODE", "disabled")
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("ALLOWED_ORIGINS", "https://App.example.com, https://b.example.com")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if cfg.LogLevel != slog.LevelDebug {
+		t.Errorf("LogLevel = %v, want DEBUG", cfg.LogLevel)
+	}
+	if want := []string{"https://app.example.com", "https://b.example.com"}; !slices.Equal(cfg.AllowedOrigins, want) {
+		t.Errorf("AllowedOrigins = %v, want %v", cfg.AllowedOrigins, want)
+	}
+
+	t.Setenv("LOG_LEVEL", "loud")
+	if _, err := config.Load(); err == nil {
+		t.Error("expected an error for an unknown LOG_LEVEL")
 	}
 }
