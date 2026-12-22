@@ -327,16 +327,15 @@ func (s *Syncer) loadPluginFiles(
 		return filterSubtree(mpFiles, source.RelPath), nil
 	}
 
-	return s.fetchRepoTarball(ctx, source.Kind, source.Host, source.Repo, source.Ref, s.tokenFor(source.Kind, source.Host, mp))
+	return s.fetchRepoTarball(ctx, source.Kind, source.Host, source.Repo, source.Ref, tokenFor(source.Kind, source.Host, mp))
 }
 
-// tokenFor selects the credential for a plugin host. The marketplace that lists the plugin
-// comes first, because several marketplaces can use the same host with different tokens.
-func (s *Syncer) tokenFor(platform, host string, owner config.MarketplaceConfig) string {
-	for _, mp := range append([]config.MarketplaceConfig{owner}, s.cfg.Marketplaces...) {
-		if mp.Platform == platform && strings.EqualFold(mp.Host, host) && mp.Token != "" {
-			return mp.Token
-		}
+// tokenFor returns the token of the marketplace that lists the plugin, if the plugin is on
+// the same host. A marketplace never uses the token of another one, so that a public catalog
+// cannot pull private repositories into the index.
+func tokenFor(platform, host string, owner config.MarketplaceConfig) string {
+	if owner.Platform == platform && strings.EqualFold(owner.Host, host) {
+		return owner.Token
 	}
 
 	return ""

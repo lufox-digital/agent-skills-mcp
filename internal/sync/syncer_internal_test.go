@@ -497,19 +497,51 @@ func TestSyncOnceFirstPluginWinsOnDuplicateSkill(t *testing.T) {
 	}
 }
 
-func TestTokenForPrefersOwningMarketplace(t *testing.T) {
-	first, second := gitlabMarketplace(), gitlabMarketplace()
-	second.ID, second.Token = "second", "lab-two"
-	s, _ := newTestSyncer(&fakeForge{}, first, second)
+func TestSyncOnceUsesOnlyTheTokenOfTheListingMarketplace(t *testing.T) {
+	const (
+		pluginURL  = "https://git.example.com/api/v4/projects/team%2Fskill/repository/archive.tar.gz"
+		pluginJSON = `{"plugins":[{"name":"team","source":{"source":"url","url":"https://git.example.com/team/skill.git"}}]}`
+	)
 
-	if got := s.tokenFor("gitlab", "git.example.com", second); got != "lab-two" {
-		t.Errorf("own host: token = %q, want lab-two", got)
+	cases := []struct {
+		name       string
+		listingURL string
+		want       string
+	}{
+		{"listed by the GitLab marketplace", gitlabArchiveURL, "lab-test"},
+		{"listed by the public GitHub marketplace", githubArchiveURL, ""},
 	}
-	if got := s.tokenFor("gitlab", "git.example.com", githubMarketplace()); got != "lab-test" {
-		t.Errorf("host of another marketplace: token = %q, want lab-test", got)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forge := &fakeForge{archives: map[string][]byte{
+				gitlabArchiveURL: repoArchive(t, map[string]string{"SKILL.md": skillMD("lab")}),
+				githubArchiveURL: repoArchive(t, map[string]string{"SKILL.md": skillMD("pub")}),
+				pluginURL:        repoArchive(t, map[string]string{"SKILL.md": skillMD("team")}),
+			}}
+			forge.archives[tc.listingURL] = repoArchive(t, map[string]string{".claude-plugin/marketplace.json": pluginJSON})
+			s, _ := newTestSyncer(forge, gitlabMarketplace(), githubMarketplace())
+
+			s.SyncOnce(t.Context())
+
+			if got := forge.request(t, pluginURL).Header.Get("PRIVATE-TOKEN"); got != tc.want {
+				t.Fatalf("PRIVATE-TOKEN = %q, want %q", got, tc.want)
+			}
+		})
 	}
-	if got := s.tokenFor("github", "github.com", first); got != "" {
-		t.Errorf("host without credential: token = %q, want none", got)
+}
+
+func TestTokenForMatchesPlatformAndHost(t *testing.T) {
+	owner := gitlabMarketplace()
+
+	for _, tc := range []struct{ platform, host, want string }{
+		{"gitlab", "GIT.example.com", "lab-test"},
+		{"gitlab", "other.example.com", ""},
+		{"github", "github.com", ""},
+	} {
+		if got := tokenFor(tc.platform, tc.host, owner); got != tc.want {
+			t.Errorf("%s on %s: token = %q, want %q", tc.platform, tc.host, got, tc.want)
+		}
 	}
 }
 

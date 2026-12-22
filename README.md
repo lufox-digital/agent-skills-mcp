@@ -27,6 +27,8 @@ Plugin sources inside `marketplace.json` can be:
 
 Multi-skill repositories (multiple `SKILL.md` files per repository) are discovered recursively.
 
+Each marketplace uses only its own token, and only on its own host. Plugin repositories on any other host are downloaded without a token, so they must be public.
+
 When a download fails temporarily, the affected skills stay available in their last fetched version, and `/healthz` reports the number of failures as `sync_errors`. A repository that answers HTTP 404 or 410 is removed from the index. If a sync would leave the index empty, the previous index stays in place.
 
 ## Exposed MCP Tools (Read-Only)
