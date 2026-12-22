@@ -159,7 +159,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
-		return Identity{}, err
+		return Identity{}, fmt.Errorf("%w: %w", errUnavailable, err)
 	}
 
 	id, err := v.parseIdentity(body)

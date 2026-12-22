@@ -104,7 +104,7 @@ func TestMiddlewareFailureResponses(t *testing.T) {
 
 	cases := []struct {
 		name          string
-		upstream      int // 0 closes the connection
+		upstream      int // 0 closes the connection, -1 closes it within the body
 		token         string
 		wantCode      int
 		wantChallenge string
@@ -114,12 +114,17 @@ func TestMiddlewareFailureResponses(t *testing.T) {
 		{"provider error", http.StatusBadGateway, "secret-tok", http.StatusServiceUnavailable, ""},
 		{"provider rate limit", http.StatusTooManyRequests, "secret-tok", http.StatusServiceUnavailable, ""},
 		{"provider unreachable", 0, "secret-tok", http.StatusServiceUnavailable, ""},
+		{"provider stops within the body", -1, "secret-tok", http.StatusServiceUnavailable, ""},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			oidc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				if tc.upstream == 0 {
+				if tc.upstream == -1 {
+					w.Header().Set("Content-Length", "100")
+					_, _ = w.Write([]byte("{"))
+				}
+				if tc.upstream <= 0 {
 					panic(http.ErrAbortHandler)
 				}
 				w.WriteHeader(tc.upstream)
