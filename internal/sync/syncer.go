@@ -22,6 +22,21 @@ import (
 	"github.com/lufox-digital/agent-skills-mcp/internal/store"
 )
 
+// maxExpansion limits how far an archive may expand, relative to the compressed size limit.
+// It also covers entries that are skipped, because skipping them still decompresses them.
+const maxExpansion = 20
+
+var errArchiveExpanded = errors.New("archive exceeded the decompression limit")
+
+type httpStatusError struct {
+	code int
+	host string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d from %s", e.code, e.host)
+}
+
 // Syncer downloads marketplace manifests and skill repositories over HTTPS tarballs
 // (no external git binary, no shell exec) and updates the atomic skill store.
 type Syncer struct {
@@ -121,55 +136,92 @@ func (s *Syncer) RunPeriodic(ctx context.Context) {
 	}
 }
 
+// syncResult is the outcome for one marketplace or one of its plugins.
+type syncResult struct {
+	skills   []*store.Skill
+	retained int // skills taken over from the previous snapshot
+	errs     []string
+}
+
 // SyncOnce fetches all configured marketplaces and atomically replaces the store snapshot.
+// Skills of a source that fails temporarily stay in the index in their last fetched version.
 func (s *Syncer) SyncOnce(ctx context.Context) {
 	start := time.Now()
 	var (
-		allSkills []*store.Skill
-		errs      []string
-		bySource  = make(map[string]int)
+		total    syncResult
+		bySource = make(map[string]int)
 	)
 
 	for _, mp := range s.cfg.Marketplaces {
-		skills, mpErrs := s.syncMarketplace(ctx, mp)
-		allSkills = append(allSkills, skills...)
-		bySource[mp.ID] = len(skills)
-		errs = append(errs, mpErrs...)
+		res := s.syncMarketplace(ctx, mp)
+		total.skills = append(total.skills, res.skills...)
+		total.retained += res.retained
+		total.errs = append(total.errs, res.errs...)
+		bySource[mp.ID] = len(res.skills)
+	}
+
+	for _, msg := range total.errs {
+		s.logger.Warn("marketplace sync error", "error", msg)
 	}
 
 	prevStats := s.store.Stats()
-	if len(allSkills) > 0 || prevStats.TotalSkills == 0 {
-		stats := store.SyncStats{
-			LastSyncAt:  time.Now().UTC(),
-			DurationMs:  time.Since(start).Milliseconds(),
-			TotalSkills: len(allSkills),
-			BySource:    bySource,
-			Errors:      errs,
-		}
-		s.store.Replace(allSkills, stats)
-		s.logger.Info("marketplace sync completed",
-			"total_skills", len(allSkills),
-			"by_source", bySource,
-			"errors", len(errs),
-			"duration_ms", stats.DurationMs,
-		)
-	} else {
-		s.logger.Error("marketplace sync produced 0 skills; keeping previous snapshot", "errors", errs)
+	if len(total.skills) == 0 && prevStats.TotalSkills > 0 {
+		prevStats.Errors = total.errs
+		s.store.Replace(s.store.Skills(), prevStats)
+		s.logger.Error("marketplace sync produced 0 skills; keeping previous snapshot", "errors", len(total.errs))
+
+		return
 	}
+
+	lastSyncAt := time.Now().UTC()
+	if total.retained > 0 && total.retained == len(total.skills) {
+		lastSyncAt = prevStats.LastSyncAt // nothing was fetched
+	}
+
+	stats := store.SyncStats{
+		LastSyncAt:  lastSyncAt,
+		DurationMs:  time.Since(start).Milliseconds(),
+		TotalSkills: len(total.skills),
+		BySource:    bySource,
+		Errors:      total.errs,
+	}
+	s.store.Replace(total.skills, stats)
+	s.logger.Info("marketplace sync completed",
+		"total_skills", len(total.skills),
+		"retained_skills", total.retained,
+		"by_source", bySource,
+		"errors", len(total.errs),
+		"duration_ms", stats.DurationMs,
+	)
 }
 
-type syncJob struct {
-	entry  PluginEntry
-	source ResolvedSource
+// failed builds the result for a source that could not be fetched. It keeps the skills
+// selected by keep, unless the source is gone.
+func (s *Syncer) failed(err error, msg string, keep func(*store.Skill) bool) syncResult {
+	res := syncResult{errs: []string{msg}}
+
+	if statusErr, ok := errors.AsType[*httpStatusError](err); ok &&
+		(statusErr.code == http.StatusNotFound || statusErr.code == http.StatusGone) {
+		return res
+	}
+
+	for _, sk := range s.store.Skills() {
+		if keep(sk) {
+			res.skills = append(res.skills, sk)
+		}
+	}
+
+	res.retained = len(res.skills)
+
+	return res
 }
 
-func (s *Syncer) syncMarketplace(ctx context.Context, mp config.MarketplaceConfig) ([]*store.Skill, []string) {
+func (s *Syncer) syncMarketplace(ctx context.Context, mp config.MarketplaceConfig) syncResult {
+	fromMarketplace := func(sk *store.Skill) bool { return sk.Source == mp.ID }
+
 	mpFiles, err := s.fetchRepoTarball(ctx, mp.Platform, mp.Host, mp.Repo, mp.Ref, mp.Token)
 	if err != nil {
-		msg := fmt.Sprintf("marketplace %s (%s/%s): %v", mp.ID, mp.Host, mp.Repo, err)
-		s.logger.Error("failed to fetch marketplace repo", "error", msg)
-
-		return nil, []string{msg}
+		return s.failed(err, fmt.Sprintf("marketplace %s (%s/%s): %v", mp.ID, mp.Host, mp.Repo, err), fromMarketplace)
 	}
 
 	manifestRaw, ok := mpFiles[".claude-plugin/marketplace.json"]
@@ -181,112 +233,110 @@ func (s *Syncer) syncMarketplace(ctx context.Context, mp config.MarketplaceConfi
 		repoURL := fmt.Sprintf("https://%s/%s", mp.Host, mp.Repo)
 		direct := ExtractSkillsFromFiles(mpFiles, mp.ID, mp.Priority, mp.Repo, "general", "", repoURL)
 		if len(direct) > 0 {
-			return direct, nil
+			return syncResult{skills: direct}
 		}
 
-		return nil, []string{fmt.Sprintf("marketplace %s: no marketplace.json or SKILL.md found", mp.ID)}
+		return syncResult{errs: []string{fmt.Sprintf("marketplace %s: no marketplace.json or SKILL.md found", mp.ID)}}
 	}
 
 	var manifest MarketplaceManifest
 	if err := json.Unmarshal([]byte(manifestRaw), &manifest); err != nil {
-		return nil, []string{fmt.Sprintf("marketplace %s: invalid marketplace.json: %v", mp.ID, err)}
+		return s.failed(err, fmt.Sprintf("marketplace %s: invalid marketplace.json: %v", mp.ID, err), fromMarketplace)
 	}
 
-	return s.syncManifestJobs(ctx, mp, mpFiles, manifest)
+	return s.syncManifest(ctx, mp, mpFiles, manifest)
 }
 
-func (s *Syncer) syncManifestJobs(
+func (s *Syncer) syncManifest(
 	ctx context.Context,
 	mp config.MarketplaceConfig,
 	mpFiles map[string]string,
 	manifest MarketplaceManifest,
-) ([]*store.Skill, []string) {
+) syncResult {
 	var (
-		errs []string
-		jobs []syncJob
+		wg      gosync.WaitGroup
+		results = make([]syncResult, len(manifest.Plugins))
+		sem     = make(chan struct{}, s.cfg.SyncConcurrency)
 	)
 
-	for _, entry := range manifest.Plugins {
-		resolved, err := ResolveSource(entry.RawSource, mp.Platform, mp.Host, mp.Repo)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s/%s: %v", mp.ID, entry.Name, err))
-
-			continue
-		}
-
-		jobs = append(jobs, syncJob{entry: entry, source: resolved})
-	}
-
-	var (
-		wg        gosync.WaitGroup
-		mu        gosync.Mutex
-		collected []*store.Skill
-		sem       = make(chan struct{}, s.cfg.SyncConcurrency)
-	)
-
-	for _, j := range jobs {
-		wg.Add(1)
-
-		go func(j syncJob) {
-			defer wg.Done()
-
+	for i, entry := range manifest.Plugins {
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			repoFiles, err := s.loadJobFiles(ctx, mp, mpFiles, j)
-			if err != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Sprintf("%s/%s (%s): %v", mp.ID, j.entry.Name, j.source.Repo, err))
-				mu.Unlock()
-
-				return
-			}
-
-			skills := ExtractSkillsFromFiles(
-				repoFiles,
-				mp.ID,
-				mp.Priority,
-				j.entry.Name,
-				j.entry.Category,
-				j.entry.Description,
-				j.source.RepoURL,
-			)
-
-			mu.Lock()
-			collected = append(collected, skills...)
-			mu.Unlock()
-		}(j)
+			results[i] = s.syncPlugin(ctx, mp, mpFiles, entry)
+		})
 	}
 
 	wg.Wait()
 
-	return collected, errs
-}
+	// Merge in manifest order, so that the first plugin wins when two define the same skill.
+	var merged syncResult
+	seen := make(map[string]struct{})
 
-func (s *Syncer) loadJobFiles(
-	ctx context.Context,
-	mp config.MarketplaceConfig,
-	mpFiles map[string]string,
-	j syncJob,
-) (map[string]string, error) {
-	if j.source.Kind == "relative" {
-		return filterSubtree(mpFiles, j.source.RelPath), nil
-	}
+	for _, res := range results {
+		merged.errs = append(merged.errs, res.errs...)
 
-	token := s.tokenFor(j.source.Kind, j.source.Host, mp)
+		for _, sk := range res.skills {
+			if _, dup := seen[sk.ID]; dup {
+				continue
+			}
 
-	return s.fetchRepoTarball(ctx, j.source.Kind, j.source.Host, j.source.Repo, j.source.Ref, token)
-}
+			seen[sk.ID] = struct{}{}
+			merged.skills = append(merged.skills, sk)
 
-func (s *Syncer) tokenFor(platform, host string, fallback config.MarketplaceConfig) string {
-	for _, mp := range s.cfg.Marketplaces {
-		if mp.Platform == platform && strings.EqualFold(mp.Host, host) && mp.Token != "" {
-			return mp.Token
+			if res.retained > 0 {
+				merged.retained++
+			}
 		}
 	}
 
-	if strings.EqualFold(fallback.Host, host) {
-		return fallback.Token
+	return merged
+}
+
+func (s *Syncer) syncPlugin(
+	ctx context.Context,
+	mp config.MarketplaceConfig,
+	mpFiles map[string]string,
+	entry PluginEntry,
+) syncResult {
+	source, err := ResolveSource(entry.RawSource, mp.Platform, mp.Host, mp.Repo)
+	if err != nil {
+		return syncResult{errs: []string{fmt.Sprintf("%s/%s: %v", mp.ID, entry.Name, err)}}
+	}
+
+	files, err := s.loadPluginFiles(ctx, mp, mpFiles, source)
+	if err != nil {
+		return s.failed(err, fmt.Sprintf("%s/%s (%s): %v", mp.ID, entry.Name, source.Repo, err), func(sk *store.Skill) bool {
+			return sk.Source == mp.ID && sk.RepoURL == source.RepoURL
+		})
+	}
+
+	return syncResult{
+		skills: ExtractSkillsFromFiles(files, mp.ID, mp.Priority, entry.Name, entry.Category, entry.Description, source.RepoURL),
+	}
+}
+
+func (s *Syncer) loadPluginFiles(
+	ctx context.Context,
+	mp config.MarketplaceConfig,
+	mpFiles map[string]string,
+	source ResolvedSource,
+) (map[string]string, error) {
+	if source.Kind == "relative" {
+		return filterSubtree(mpFiles, source.RelPath), nil
+	}
+
+	return s.fetchRepoTarball(ctx, source.Kind, source.Host, source.Repo, source.Ref, s.tokenFor(source.Kind, source.Host, mp))
+}
+
+// tokenFor selects the credential for a plugin host. The marketplace that lists the plugin
+// comes first, because several marketplaces can use the same host with different tokens.
+func (s *Syncer) tokenFor(platform, host string, owner config.MarketplaceConfig) string {
+	for _, mp := range append([]config.MarketplaceConfig{owner}, s.cfg.Marketplaces...) {
+		if mp.Platform == platform && strings.EqualFold(mp.Host, host) && mp.Token != "" {
+			return mp.Token
+		}
 	}
 
 	return ""
@@ -303,7 +353,7 @@ func (s *Syncer) fetchRepoTarball(ctx context.Context, platform, host, repo, ref
 		return nil, fmt.Errorf("disallowed git host %q", host)
 	}
 
-	downloadURL, err := buildArchiveURL(platform, host, repo, ref)
+	downloadURL, err := buildArchiveURL(platform, host, repo, ref, token != "")
 	if err != nil {
 		return nil, err
 	}
@@ -330,15 +380,26 @@ func (s *Syncer) fetchRepoTarball(ctx context.Context, platform, host, repo, ref
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, host)
+		return nil, &httpStatusError{code: resp.StatusCode, host: host}
 	}
 
 	return UnpackTarGz(resp.Body, s.cfg.MaxArchiveBytes, s.cfg.MaxFileBytes)
 }
 
-func buildArchiveURL(platform, host, repo, ref string) (string, error) {
+// buildArchiveURL returns the archive address of a repository. GitHub limits anonymous API
+// calls to 60 per hour, less than one sync of a larger marketplace can need. Anonymous
+// downloads therefore use the archive links of github.com, which are not part of the API.
+func buildArchiveURL(platform, host, repo, ref string, authenticated bool) (string, error) {
 	switch platform {
 	case "github":
+		if !authenticated {
+			if ref == "" {
+				ref = "HEAD"
+			}
+
+			return fmt.Sprintf("https://github.com/%s/archive/%s.tar.gz", repo, url.PathEscape(ref)), nil
+		}
+
 		if ref != "" {
 			return fmt.Sprintf("https://api.github.com/repos/%s/tarball/%s", repo, url.PathEscape(ref)), nil
 		}
@@ -357,6 +418,23 @@ func buildArchiveURL(platform, host, repo, ref string) (string, error) {
 	}
 }
 
+// cappedReader fails once more than left bytes were read.
+type cappedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+
+	if c.left < 0 {
+		return n, errArchiveExpanded
+	}
+
+	return n, err
+}
+
 // UnpackTarGz safely extracts UTF-8 regular files from a gzipped tarball with size caps
 // and path traversal checks.
 func UnpackTarGz(r io.Reader, maxArchiveBytes, maxFileBytes int64) (map[string]string, error) {
@@ -370,7 +448,7 @@ func UnpackTarGz(r io.Reader, maxArchiveBytes, maxFileBytes int64) (map[string]s
 	maxUncompressed := maxArchiveBytes * 2
 	var totalRead int64
 
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(&cappedReader{r: gz, left: maxArchiveBytes * maxExpansion})
 	files := make(map[string]string)
 
 	for {

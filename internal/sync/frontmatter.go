@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"encoding/json"
 	"strings"
 )
 
@@ -42,7 +43,7 @@ func ParseFrontmatter(content string) Frontmatter {
 		key := strings.ToLower(strings.TrimSpace(line[:colon]))
 		val := strings.TrimSpace(line[colon+1:])
 
-		if val == "|" || val == ">" || val == "|-" || val == ">-" {
+		if isBlockScalarHeader(val) {
 			val, i = consumeBlockScalar(fmLines, i)
 		} else {
 			val = unquoteYAML(val)
@@ -69,6 +70,11 @@ func findFrontmatterEnd(lines []string) int {
 	return -1
 }
 
+// isBlockScalarHeader reports whether val starts a block scalar, such as "|", ">-" or "|2+".
+func isBlockScalarHeader(val string) bool {
+	return val != "" && (val[0] == '|' || val[0] == '>') && strings.Trim(val[1:], "+-123456789") == ""
+}
+
 func consumeBlockScalar(lines []string, idx int) (string, int) {
 	var block []string
 
@@ -87,11 +93,25 @@ func consumeBlockScalar(lines []string, idx int) (string, int) {
 
 func unquoteYAML(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
-		}
+	if len(s) < 2 || s[0] != s[len(s)-1] {
+		return s
 	}
 
-	return s
+	inner := s[1 : len(s)-1]
+
+	switch s[0] {
+	case '\'':
+		return strings.ReplaceAll(inner, "''", "'")
+	case '"':
+		// JSON strings are a subset of YAML double-quoted scalars. Text with a
+		// YAML-only escape stays as written.
+		var decoded string
+		if err := json.Unmarshal([]byte(s), &decoded); err == nil {
+			return decoded
+		}
+
+		return inner
+	default:
+		return s
+	}
 }

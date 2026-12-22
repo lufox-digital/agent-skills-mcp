@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
+
+	"github.com/lufox-digital/agent-skills-mcp/internal/store"
 )
 
 // MarketplaceManifest represents .claude-plugin/marketplace.json or .agents/plugins/marketplace.json.
@@ -55,7 +58,13 @@ func ResolveSource(raw json.RawMessage, parentPlatform, parentHost, parentRepo s
 			return ResolvedSource{}, err
 		}
 
-		rel = strings.TrimPrefix(strings.TrimSpace(rel), "./")
+		// "." and "./" name the repository root, which is the empty prefix.
+		rel = strings.Trim(strings.TrimSpace(rel), "/")
+		if path.Clean(rel) == "." {
+			rel = ""
+		} else if rel = store.CleanRelPath(rel); rel == "" {
+			return ResolvedSource{}, fmt.Errorf("relative source %s leaves the repository", trimmed)
+		}
 
 		return ResolvedSource{
 			Kind:    "relative",

@@ -64,6 +64,11 @@ func (s *Store) Replace(skills []*Skill, stats SyncStats) {
 	})
 }
 
+// Skills returns the indexed skills. Callers must not modify them.
+func (s *Store) Skills() []*Skill {
+	return s.snap.Load().skills
+}
+
 // Stats returns metadata from the latest completed sync.
 func (s *Store) Stats() SyncStats {
 	return s.snap.Load().stats

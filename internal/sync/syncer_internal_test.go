@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,6 +30,7 @@ const (
 type fakeForge struct {
 	mu       gosync.Mutex
 	archives map[string][]byte
+	statuses map[string]int // overrides 200 for a known and 404 for an unknown archive
 	requests []*http.Request
 	gate     chan struct{} // when set, each request waits for one receive
 }
@@ -46,6 +48,9 @@ func (f *fakeForge) RoundTrip(req *http.Request) (*http.Response, error) {
 	status := http.StatusOK
 	if !ok {
 		status = http.StatusNotFound
+	}
+	if override, ok := f.statuses[req.URL.String()]; ok {
+		status = override
 	}
 
 	return &http.Response{
@@ -166,7 +171,7 @@ func skillIDs(st *store.Store) []string {
 }
 
 func TestSyncOnceResolvesManifestSources(t *testing.T) {
-	const remoteURL = "https://api.github.com/repos/org/remote/tarball/v1"
+	const remoteURL = "https://github.com/org/remote/archive/v1.tar.gz"
 
 	forge := &fakeForge{archives: map[string][]byte{
 		gitlabArchiveURL: repoArchive(t, map[string]string{
@@ -272,6 +277,212 @@ func TestSyncOnceKeepsSnapshotWhenAllDownloadsFail(t *testing.T) {
 	}
 	if got, want := skillIDs(st), []string{"public/kept"}; !slices.Equal(got, want) {
 		t.Fatalf("skills = %v, want %v", got, want)
+	}
+}
+
+func TestSyncOnceRetainsSkillsOfFailedSources(t *testing.T) {
+	const pluginURL = "https://api.github.com/repos/org/remote/tarball"
+
+	cases := []struct {
+		name    string
+		failURL string
+		status  int
+		want    []string
+	}{
+		{"plugin rate limited", pluginURL, http.StatusForbidden, []string{"internal/lab", "public/local", "public/remote"}},
+		{"plugin gone", pluginURL, http.StatusNotFound, []string{"internal/lab", "public/local"}},
+		{"marketplace unavailable", githubArchiveURL, http.StatusBadGateway, []string{"internal/lab", "public/local", "public/remote"}},
+		{"marketplace gone", githubArchiveURL, http.StatusNotFound, []string{"internal/lab"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				forge := &fakeForge{statuses: map[string]int{}, archives: map[string][]byte{
+					githubArchiveURL: repoArchive(t, map[string]string{
+						".claude-plugin/marketplace.json": `{"plugins":[
+							{"name":"local","source":"./local"},
+							{"name":"remote","source":{"source":"github","repo":"org/remote"}}
+						]}`,
+						"local/SKILL.md": skillMD("local"),
+					}),
+					pluginURL:        repoArchive(t, map[string]string{"SKILL.md": skillMD("remote")}),
+					gitlabArchiveURL: repoArchive(t, map[string]string{"SKILL.md": skillMD("lab")}),
+				}}
+				s, st := newTestSyncer(forge, githubMarketplace(), gitlabMarketplace())
+				s.SyncOnce(t.Context())
+				first := st.Stats()
+				if len(first.Errors) != 0 || first.TotalSkills != 3 {
+					t.Fatalf("first sync = %+v", first)
+				}
+
+				time.Sleep(time.Minute)
+				forge.statuses[tc.failURL] = tc.status
+				s.SyncOnce(t.Context())
+
+				if got := skillIDs(st); !slices.Equal(got, tc.want) {
+					t.Fatalf("skills = %v, want %v", got, tc.want)
+				}
+				stats := st.Stats()
+				if len(stats.Errors) != 1 || stats.TotalSkills != len(tc.want) || !stats.LastSyncAt.After(first.LastSyncAt) {
+					t.Fatalf("stats = %+v", stats)
+				}
+			})
+		})
+	}
+}
+
+func TestSyncOnceRetainsOnlyListedPlugins(t *testing.T) {
+	const (
+		apiURL  = "https://api.github.com/repos/org/"
+		pluginA = `{"name":"a","source":{"source":"github","repo":"org/a"}}`
+		pluginB = `{"name":"b","source":{"source":"github","repo":"org/b"}}`
+	)
+
+	cases := []struct {
+		name     string
+		manifest string
+		want     []string
+	}{
+		{"delisted plugin", pluginA, []string{"public/a"}},
+		{"delisted plugin beside a fresh one", `{"name":"new","source":"./new"},` + pluginA, []string{"public/a", "public/new"}},
+		{"changed repository", `{"name":"a","source":{"source":"github","repo":"org/moved"}},` + pluginB, []string{"public/b"}},
+		{"changed to a disallowed host", `{"name":"a","source":{"source":"url","url":"https://evil.example.net/org/a"}},` + pluginB, []string{"public/b"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manifest := func(plugins string) []byte {
+					return repoArchive(t, map[string]string{
+						".claude-plugin/marketplace.json": `{"plugins":[` + plugins + `]}`,
+						"new/SKILL.md":                    skillMD("new"),
+					})
+				}
+				forge := &fakeForge{statuses: map[string]int{}, archives: map[string][]byte{
+					githubArchiveURL:     manifest(pluginA + "," + pluginB),
+					apiURL + "a/tarball": repoArchive(t, map[string]string{"SKILL.md": skillMD("a")}),
+					apiURL + "b/tarball": repoArchive(t, map[string]string{"SKILL.md": skillMD("b")}),
+				}}
+				s, st := newTestSyncer(forge, githubMarketplace())
+				s.SyncOnce(t.Context())
+				first := st.Stats()
+
+				time.Sleep(time.Minute)
+				forge.archives[githubArchiveURL] = manifest(tc.manifest)
+				for _, repo := range []string{"a", "b", "moved"} {
+					forge.statuses[apiURL+repo+"/tarball"] = http.StatusForbidden
+				}
+				s.SyncOnce(t.Context())
+
+				if got := skillIDs(st); !slices.Equal(got, tc.want) {
+					t.Fatalf("skills = %v, want %v", got, tc.want)
+				}
+				stats := st.Stats()
+				fresh := slices.Contains(tc.want, "public/new")
+				if stats.TotalSkills != len(tc.want) || stats.BySource["public"] != len(tc.want) || stats.LastSyncAt.After(first.LastSyncAt) != fresh {
+					t.Fatalf("stats = %+v, first sync at %s", stats, first.LastSyncAt)
+				}
+			})
+		})
+	}
+}
+
+func TestSyncOnceDropsGoneMarketplaceWhileAnotherFails(t *testing.T) {
+	forge := &fakeForge{statuses: map[string]int{}, archives: map[string][]byte{
+		githubArchiveURL: repoArchive(t, map[string]string{"SKILL.md": skillMD("pub")}),
+		gitlabArchiveURL: repoArchive(t, map[string]string{"SKILL.md": skillMD("lab")}),
+	}}
+	s, st := newTestSyncer(forge, githubMarketplace(), gitlabMarketplace())
+	s.SyncOnce(t.Context())
+
+	forge.statuses[githubArchiveURL] = http.StatusNotFound
+	forge.statuses[gitlabArchiveURL] = http.StatusBadGateway
+	s.SyncOnce(t.Context())
+
+	if got, want := skillIDs(st), []string{"internal/lab"}; !slices.Equal(got, want) {
+		t.Fatalf("skills = %v, want %v", got, want)
+	}
+}
+
+func TestBuildArchiveURL(t *testing.T) {
+	cases := []struct {
+		platform, ref string
+		authenticated bool
+		want          string
+	}{
+		{"github", "", true, "https://api.github.com/repos/o/r/tarball"},
+		{"github", "a/b", true, "https://api.github.com/repos/o/r/tarball/a%2Fb"},
+		{"github", "", false, "https://github.com/o/r/archive/HEAD.tar.gz"},
+		{"github", "v1", false, "https://github.com/o/r/archive/v1.tar.gz"},
+		{"gitlab", "", false, "https://git.example.com/api/v4/projects/o%2Fr/repository/archive.tar.gz"},
+	}
+
+	for _, tc := range cases {
+		if got, err := buildArchiveURL(tc.platform, "git.example.com", "o/r", tc.ref, tc.authenticated); err != nil || got != tc.want {
+			t.Errorf("%s ref %q authenticated %v = %q, %v; want %q", tc.platform, tc.ref, tc.authenticated, got, err, tc.want)
+		}
+	}
+
+	if _, err := buildArchiveURL("svn", "git.example.com", "o/r", "", false); err == nil {
+		t.Error("expected an error for an unknown platform")
+	}
+}
+
+func TestSyncOnceReportsErrorsWithoutAdvancingLastSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		forge := &fakeForge{statuses: map[string]int{}, archives: map[string][]byte{
+			githubArchiveURL: repoArchive(t, map[string]string{"SKILL.md": skillMD("kept")}),
+		}}
+		s, st := newTestSyncer(forge, githubMarketplace())
+		s.SyncOnce(t.Context())
+		first := st.Stats()
+
+		time.Sleep(time.Minute)
+		forge.statuses[githubArchiveURL] = http.StatusBadGateway
+		s.SyncOnce(t.Context())
+
+		stats := st.Stats()
+		if !stats.LastSyncAt.Equal(first.LastSyncAt) || stats.TotalSkills != 1 || len(stats.Errors) != 1 {
+			t.Fatalf("stats = %+v, want the first LastSyncAt %s, one skill and one error", stats, first.LastSyncAt)
+		}
+	})
+}
+
+func TestSyncOnceFirstPluginWinsOnDuplicateSkill(t *testing.T) {
+	forge := &fakeForge{archives: map[string][]byte{
+		githubArchiveURL: repoArchive(t, map[string]string{
+			".claude-plugin/marketplace.json": `{"plugins":[{"name":"first","source":"./a"},{"name":"second","source":"./b"}]}`,
+			"a/SKILL.md":                      skillMD("same"),
+			"b/SKILL.md":                      skillMD("same"),
+		}),
+	}}
+
+	for range 20 {
+		s, st := newTestSyncer(forge, githubMarketplace())
+		s.SyncOnce(t.Context())
+
+		all := st.List("", "")
+		sk, ok := st.Get("public/same")
+		if len(all) != 1 || !ok || sk.Package != "first" {
+			t.Fatalf("skills = %+v, Get = %+v; want one skill from package first", all, sk)
+		}
+	}
+}
+
+func TestTokenForPrefersOwningMarketplace(t *testing.T) {
+	first, second := gitlabMarketplace(), gitlabMarketplace()
+	second.ID, second.Token = "second", "lab-two"
+	s, _ := newTestSyncer(&fakeForge{}, first, second)
+
+	if got := s.tokenFor("gitlab", "git.example.com", second); got != "lab-two" {
+		t.Errorf("own host: token = %q, want lab-two", got)
+	}
+	if got := s.tokenFor("gitlab", "git.example.com", githubMarketplace()); got != "lab-test" {
+		t.Errorf("host of another marketplace: token = %q, want lab-test", got)
+	}
+	if got := s.tokenFor("github", "github.com", first); got != "" {
+		t.Errorf("host without credential: token = %q, want none", got)
 	}
 }
 
@@ -407,6 +618,65 @@ func TestUnpackTarGzRejectsBadArchives(t *testing.T) {
 	}
 	if _, err := UnpackTarGz(bytes.NewReader(bomb), 1000, 1000); err == nil || !strings.Contains(err.Error(), "uncompressed safety limit") {
 		t.Errorf("error = %v, want the uncompressed safety limit", err)
+	}
+}
+
+func TestUnpackTarGzLimitsSkippedEntries(t *testing.T) {
+	const maxArchive = 2000
+
+	pack := func(size int) []byte {
+		b := tarGz(t,
+			tarEntry{name: "repo/skipped.bin", content: strings.Repeat("\x00", size)},
+			tarEntry{name: "repo/keep.md", content: "ok"},
+		)
+		if len(b) > maxArchive {
+			t.Fatalf("test archive has %d bytes, must stay within %d", len(b), maxArchive)
+		}
+
+		return b
+	}
+
+	if _, err := UnpackTarGz(bytes.NewReader(pack(maxArchive*maxExpansion)), maxArchive, 100); !errors.Is(err, errArchiveExpanded) {
+		t.Errorf("error = %v, want %v", err, errArchiveExpanded)
+	}
+
+	files, err := UnpackTarGz(bytes.NewReader(pack(maxArchive*maxExpansion/2)), maxArchive, 100)
+	if err != nil || files["keep.md"] != "ok" {
+		t.Errorf("skipped entry below the limit: files = %v, error = %v", files, err)
+	}
+}
+
+func TestParseFrontmatterScalars(t *testing.T) {
+	cases := []struct{ name, value, want string }{
+		{"escaped double quotes", `"asks to \"review since X\"."`, `asks to "review since X".`},
+		{"doubled single quotes", `'tickets in ''QA'' status'`, "tickets in 'QA' status"},
+		{"YAML-only escape stays as written", `"a\_b"`, `a\_b`},
+		{"single quote character", `'`, `'`},
+		{"unquoted", "plain: text", "plain: text"},
+		{"literal block, keep", "|+\n  one\n  two", "one two"},
+		{"folded block with indentation", ">2-\n  one\n  two", "one two"},
+		{"text that starts like a block", "> quoted", "> quoted"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ParseFrontmatter("---\ndescription: " + tc.value + "\nname: n\n---\n"); got.Description != tc.want || got.Name != "n" {
+				t.Fatalf("got %+v, want description %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveSourceRelativePaths(t *testing.T) {
+	for raw, want := range map[string]string{".": "", "./": "", "./a/../b/": "b", "/plugins/x": "plugins/x"} {
+		got, err := ResolveSource(json.RawMessage(`"`+raw+`"`), "gitlab", "git.example.com", "grp/mp")
+		if err != nil || got.RelPath != want {
+			t.Errorf("ResolveSource(%q) = %q, %v; want %q", raw, got.RelPath, err, want)
+		}
+	}
+
+	if _, err := ResolveSource(json.RawMessage(`"../other"`), "gitlab", "git.example.com", "grp/mp"); err == nil {
+		t.Error("expected an error for a path outside the repository")
 	}
 }
 
