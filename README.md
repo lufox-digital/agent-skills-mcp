@@ -60,6 +60,21 @@ Expose the service over **HTTPS (port 443)** via your reverse proxy (Caddy, Trae
 * `POST https://skills-mcp.example.com/webhooks/github` — Optional GitHub push webhook (`X-Hub-Signature-256`)
 * `POST https://skills-mcp.example.com/webhooks/gitlab` — Optional GitLab push webhook (`X-Gitlab-Token`)
 
+CI publishes the `main` branch as `ghcr.io/lufox-digital/agent-skills-mcp:main`.
+
+### Sharing one host with other MCP servers
+
+The service can sit below a path of a shared host, for example `https://mcp.example.com/skills`. Set `MCP_PUBLIC_URL` to that address and let the reverse proxy map these paths:
+
+| Public path | Path in the container |
+| :--- | :--- |
+| `/skills` | `/mcp` |
+| `/.well-known/oauth-protected-resource/skills` | unchanged |
+| `/skills/webhooks/github` | `/webhooks/github` |
+| `/skills/webhooks/gitlab` | `/webhooks/gitlab` |
+
+Do not route `/.well-known/oauth-protected-resource` without a suffix on a shared host: that address belongs to no single server.
+
 ## Connecting to Gemini Enterprise (`gemini.admin.google.com`)
 
 ### 1. Create an OAuth 2.0 Client (Google Workspace OIDC or GitLab OIDC)
@@ -134,7 +149,7 @@ Both clients read the authorization server from the server's [protected resource
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `AUTH_MODE` | `oidc` | `oidc` (required in production) or `disabled` (local dev only) |
 | `OAUTH_USERINFO_URL` | `https://openidconnect.googleapis.com/v1/userinfo` | HTTPS OIDC UserInfo endpoint for Bearer verification |
-| `MCP_PUBLIC_URL` | *(empty)* | Public HTTPS URL of the MCP endpoint, including `/mcp`. Enables the sign-in metadata for Claude and ChatGPT |
+| `MCP_PUBLIC_URL` | *(empty)* | Public HTTPS URL of the MCP endpoint exactly as clients enter it, including its path (`/mcp`, or the path the reverse proxy maps to it). Enables the sign-in metadata for Claude and ChatGPT |
 | `OAUTH_ISSUER_URL` | `https://accounts.google.com` with the default `OAUTH_USERINFO_URL` | Issuer URL of the authorization server, exactly as its own metadata states it. Required for other providers when `MCP_PUBLIC_URL` is set |
 | `ALLOWED_EMAIL_DOMAINS` | *(required in `oidc` mode)* | Comma-separated allowlist of verified email domains |
 | `TOKEN_CACHE_TTL` | `5m` | TTL for hashed (`SHA-256`) valid token cache entries |

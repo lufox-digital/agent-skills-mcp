@@ -31,8 +31,9 @@ jobs:
     with:
       image-name: agent-skills-mcp
       platforms: linux/amd64
-      push: false
-      load: true
+      # main and tags are published; every other ref is only built and scanned.
+      push: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+      load: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
     # The called workflow declares all of these scopes, also for a build without push.
     permissions:
       contents: read
