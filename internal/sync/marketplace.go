@@ -45,7 +45,8 @@ type objectSource struct {
 // ResolveSource normalizes Claude Code / Agent Skills marketplace source definitions:
 //  1. String relative path: "./plugins/my-skill"
 //  2. GitHub object: {"source": "github", "repo": "org/my-skill"}
-//  3. URL object: {"source": "url", "url": "https://git.example.com/group/my-skill.git"}
+//  3. URL object: {"source": "url", "url": "https://git.example.com/group/my-skill.git"},
+//     also with an SSH address such as git@git.example.com:group/my-skill.git
 func ResolveSource(raw json.RawMessage, parentPlatform, parentHost, parentRepo string) (ResolvedSource, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -100,9 +101,9 @@ func resolveObjectSource(obj objectSource, parentPlatform, parentHost string) (R
 		}, nil
 
 	case "url":
-		u, err := url.Parse(strings.TrimSpace(obj.URL))
+		u, err := url.Parse(httpsURL(strings.TrimSpace(obj.URL)))
 		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return ResolvedSource{}, fmt.Errorf("invalid https url source %q", obj.URL)
+			return ResolvedSource{}, fmt.Errorf("invalid url source %q", obj.URL)
 		}
 
 		repo := strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/")
@@ -139,4 +140,26 @@ func resolveObjectSource(obj objectSource, parentPlatform, parentHost string) (R
 
 		return ResolvedSource{}, fmt.Errorf("unsupported source type %q", obj.Source)
 	}
+}
+
+// httpsURL returns the HTTPS address of a repository given by its SSH address, in the
+// form ssh://git@host:port/path or git@host:path. Archives are only fetched over HTTPS,
+// so user and SSH port are dropped. Any other address is returned as it is.
+func httpsURL(raw string) string {
+	if strings.HasPrefix(raw, "ssh://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			return raw
+		}
+
+		return "https://" + u.Hostname() + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
+	}
+
+	address, repo, found := strings.Cut(raw, ":")
+	user, host, hasUser := strings.Cut(address, "@")
+	if !found || !hasUser || user == "" || host == "" || strings.Contains(address, "/") {
+		return raw
+	}
+
+	return "https://" + host + "/" + strings.TrimPrefix(repo, "/")
 }

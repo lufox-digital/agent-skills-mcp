@@ -23,7 +23,7 @@ Each configured repository may contain:
 Plugin sources inside `marketplace.json` can be:
 * Relative paths (`"./plugins/my-skill"`)
 * GitHub references (`{"source": "github", "repo": "org/skill-repo"}`)
-* HTTPS Git URLs (`{"source": "url", "url": "https://git.example.com/group/skill-repo.git"}`)
+* Git URLs (`{"source": "url", "url": "https://git.example.com/group/skill-repo.git"}`), also in SSH form (`git@git.example.com:group/skill-repo.git`); the download always uses HTTPS
 
 Multi-skill repositories (multiple `SKILL.md` files per repository) are discovered recursively.
 
