@@ -372,7 +372,8 @@ func (s *Syncer) requireSharedProject(ctx context.Context, host, repo, token str
 	shared := project.Visibility == "internal" || project.Visibility == "public"
 
 	switch {
-	case project.Visibility == "private", shared && project.RepositoryAccess == "private":
+	case project.Visibility == "private",
+		shared && (project.RepositoryAccess == "private" || project.RepositoryAccess == "disabled"):
 		return errPrivateProject
 	case shared && project.RepositoryAccess == "enabled":
 		return nil

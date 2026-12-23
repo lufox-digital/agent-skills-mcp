@@ -70,8 +70,23 @@ func TestSyncOnceSkipsPrivateGitLabProjects(t *testing.T) {
 	}
 }
 
-func TestSyncOnceDropsLastProjectThatTurnsPrivate(t *testing.T) {
+func TestSyncOnceDropsLastProjectThatIsWithdrawn(t *testing.T) {
 	t.Parallel()
+
+	for _, withdrawn := range []string{
+		`{"visibility":"private","repository_access_level":"enabled"}`,
+		`{"visibility":"internal","repository_access_level":"private"}`,
+		`{"visibility":"internal","repository_access_level":"disabled"}`,
+	} {
+		t.Run(withdrawn, func(t *testing.T) {
+			t.Parallel()
+			assertWithdrawn(t, withdrawn)
+		})
+	}
+}
+
+func assertWithdrawn(t *testing.T, withdrawn string) {
+	t.Helper()
 
 	const api = "https://git.example.com/api/v4/projects/team%2Fonly"
 
@@ -91,10 +106,10 @@ func TestSyncOnceDropsLastProjectThatTurnsPrivate(t *testing.T) {
 		t.Fatalf("skills while internal = %d, want 1", got)
 	}
 
-	forge.archives[api] = []byte(`{"visibility":"private","repository_access_level":"enabled"}`)
+	forge.archives[api] = []byte(withdrawn)
 	s.SyncOnce(t.Context())
 
 	if got := len(st.Skills()); got != 0 {
-		t.Errorf("skills after turning private = %d, want 0", got)
+		t.Errorf("skills after the withdrawal = %d, want 0", got)
 	}
 }
