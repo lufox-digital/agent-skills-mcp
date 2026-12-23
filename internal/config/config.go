@@ -31,6 +31,8 @@ type Config struct {
 	Marketplaces []MarketplaceConfig
 	AllowedHosts map[string]struct{}
 
+	GitLabSkipPrivate bool // leave out plugin repositories that are private projects
+
 	SyncInterval    time.Duration
 	SyncConcurrency int
 	HTTPTimeout     time.Duration
@@ -82,6 +84,14 @@ func Load() (Config, error) {
 	if err := cfg.LogLevel.UnmarshalText([]byte(envOrDefault("LOG_LEVEL", "info"))); err != nil {
 		return cfg, fmt.Errorf("invalid LOG_LEVEL: %w", err)
 	}
+
+	// A typo must not silently publish private projects, so an unreadable value is an error.
+	skipPrivate, err := strconv.ParseBool(envOrDefault("GITLAB_SKIP_PRIVATE", "false"))
+	if err != nil {
+		return cfg, fmt.Errorf("invalid GITLAB_SKIP_PRIVATE: %w", err)
+	}
+
+	cfg.GitLabSkipPrivate = skipPrivate
 
 	if err := loadMarketplaces(&cfg); err != nil {
 		return cfg, err

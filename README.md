@@ -141,6 +141,7 @@ Both clients read the authorization server from the server's [protected resource
 | `INTERNAL_MARKETPLACE_REPO` | *(empty)* | GitLab `group/project` for the `internal` marketplace |
 | `INTERNAL_MARKETPLACE_REF` | `main` | Branch or tag for the `internal` marketplace |
 | `GITLAB_TOKEN` | *(empty)* | Read-only GitLab token (`read_api` scope) |
+| `GITLAB_SKIP_PRIVATE` | `false` | `true` leaves out plugin repositories that are private GitLab projects. Every signed-in user can read every indexed skill, so set it when `GITLAB_TOKEN` can read projects that not everyone may see. The marketplace repository itself is not checked |
 | `SYNC_INTERVAL` | `15m` | Periodic fallback sync interval |
 | `SYNC_CONCURRENCY` | `8` | Max parallel repository tarball fetches (1–32) |
 | `HTTP_TIMEOUT` | `20s` | Timeout for each archive download and UserInfo request |

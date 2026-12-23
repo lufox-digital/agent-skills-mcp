@@ -26,7 +26,10 @@ import (
 // It also covers entries that are skipped, because skipping them still decompresses them.
 const maxExpansion = 20
 
-var errArchiveExpanded = errors.New("archive exceeded the decompression limit")
+var (
+	errArchiveExpanded = errors.New("archive exceeded the decompression limit")
+	errPrivateProject  = errors.New("project is private")
+)
 
 type httpStatusError struct {
 	code int
@@ -306,6 +309,12 @@ func (s *Syncer) syncPlugin(
 	}
 
 	files, err := s.loadPluginFiles(ctx, mp, mpFiles, source)
+	if errors.Is(err, errPrivateProject) {
+		s.logger.Info("skipping private project", "marketplace", mp.ID, "plugin", entry.Name, "repo", source.Repo)
+
+		return syncResult{}
+	}
+
 	if err != nil {
 		return s.failed(err, fmt.Sprintf("%s/%s (%s): %v", mp.ID, entry.Name, source.Repo, err), func(sk *store.Skill) bool {
 			return sk.Source == mp.ID && sk.RepoURL == source.RepoURL
@@ -327,7 +336,41 @@ func (s *Syncer) loadPluginFiles(
 		return filterSubtree(mpFiles, source.RelPath), nil
 	}
 
-	return s.fetchRepoTarball(ctx, source.Kind, source.Host, source.Repo, source.Ref, tokenFor(source.Kind, source.Host, mp))
+	token := tokenFor(source.Kind, source.Host, mp)
+	if s.cfg.GitLabSkipPrivate && source.Kind == "gitlab" && token != "" {
+		if err := s.requireSharedProject(ctx, source.Host, source.Repo, token); err != nil {
+			return nil, err
+		}
+	}
+
+	return s.fetchRepoTarball(ctx, source.Kind, source.Host, source.Repo, source.Ref, token)
+}
+
+// requireSharedProject returns errPrivateProject unless GitLab states that the project is
+// visible to every signed-in user. Any other failure counts as a failed download, so that
+// an unanswered question never adds a project to the index.
+func (s *Syncer) requireSharedProject(ctx context.Context, host, repo, token string) error {
+	resp, err := s.get(ctx, "gitlab", host, fmt.Sprintf("https://%s/api/v4/projects/%s", host, url.PathEscape(repo)), token)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var project struct {
+		Visibility string `json:"visibility"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&project); err != nil {
+		return fmt.Errorf("read visibility from %s: %w", host, err)
+	}
+
+	switch project.Visibility {
+	case "internal", "public":
+		return nil
+	case "private":
+		return errPrivateProject
+	default:
+		return fmt.Errorf("%s reports unknown visibility %q", host, project.Visibility)
+	}
 }
 
 // tokenFor returns the token of the marketplace that lists the plugin, if the plugin is on
@@ -348,16 +391,28 @@ func (s *Syncer) isHostAllowed(host string) bool {
 }
 
 func (s *Syncer) fetchRepoTarball(ctx context.Context, platform, host, repo, ref, token string) (map[string]string, error) {
-	if !s.isHostAllowed(host) {
-		return nil, fmt.Errorf("disallowed git host %q", host)
-	}
-
 	downloadURL, err := buildArchiveURL(platform, host, repo, ref, token != "")
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, http.NoBody)
+	resp, err := s.get(ctx, platform, host, downloadURL, token)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	return UnpackTarGz(resp.Body, s.cfg.MaxArchiveBytes, s.cfg.MaxFileBytes)
+}
+
+// get requests an address of an allowed host. The caller closes the body of the response,
+// which always has status 200.
+func (s *Syncer) get(ctx context.Context, platform, host, address, token string) (*http.Response, error) {
+	if !s.isHostAllowed(host) {
+		return nil, fmt.Errorf("disallowed git host %q", host)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
@@ -382,13 +437,14 @@ func (s *Syncer) fetchRepoTarball(ctx context.Context, platform, host, repo, ref
 
 		return nil, fmt.Errorf("download from %s: %w", host, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+
 		return nil, &httpStatusError{code: resp.StatusCode, host: host}
 	}
 
-	return UnpackTarGz(resp.Body, s.cfg.MaxArchiveBytes, s.cfg.MaxFileBytes)
+	return resp, nil
 }
 
 // buildArchiveURL returns the archive address of a repository. GitHub limits anonymous API

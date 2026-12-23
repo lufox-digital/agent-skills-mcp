@@ -114,6 +114,31 @@ func TestLoadLogLevelAndOrigins(t *testing.T) {
 	}
 }
 
+func TestLoadGitLabSkipPrivate(t *testing.T) {
+	t.Setenv("MARKETPLACES_JSON", "")
+	t.Setenv("PUBLIC_MARKETPLACE_REPO", "org/repo")
+	t.Setenv("AUTH_MODE", "disabled")
+
+	for raw, want := range map[string]bool{"": false, "false": false, "true": true, "1": true} {
+		t.Setenv("GITLAB_SKIP_PRIVATE", raw)
+
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("GITLAB_SKIP_PRIVATE=%q: %v", raw, err)
+		}
+
+		if cfg.GitLabSkipPrivate != want {
+			t.Errorf("GITLAB_SKIP_PRIVATE=%q gives %v, want %v", raw, cfg.GitLabSkipPrivate, want)
+		}
+	}
+
+	t.Setenv("GITLAB_SKIP_PRIVATE", "yes")
+
+	if _, err := config.Load(); err == nil {
+		t.Error("expected an error for an unreadable GITLAB_SKIP_PRIVATE")
+	}
+}
+
 func TestLoadUsesGitLabTokenForOneHostOnly(t *testing.T) {
 	const (
 		first  = `{"id":"a","platform":"gitlab","host":"git.example.com","repo":"g/a"}`
