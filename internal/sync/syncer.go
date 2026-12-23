@@ -143,6 +143,7 @@ func (s *Syncer) RunPeriodic(ctx context.Context) {
 type syncResult struct {
 	skills   []*store.Skill
 	retained int // skills taken over from the previous snapshot
+	withheld int // plugins left out because their project is private
 	errs     []string
 }
 
@@ -159,6 +160,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) {
 		res := s.syncMarketplace(ctx, mp)
 		total.skills = append(total.skills, res.skills...)
 		total.retained += res.retained
+		total.withheld += res.withheld
 		total.errs = append(total.errs, res.errs...)
 		bySource[mp.ID] = len(res.skills)
 	}
@@ -168,7 +170,8 @@ func (s *Syncer) SyncOnce(ctx context.Context) {
 	}
 
 	prevStats := s.store.Stats()
-	if len(total.skills) == 0 && prevStats.TotalSkills > 0 {
+	// An outage must not empty the index, but projects that turned private have to leave it.
+	if len(total.skills) == 0 && prevStats.TotalSkills > 0 && total.withheld == 0 {
 		prevStats.Errors = total.errs
 		s.store.Replace(s.store.Skills(), prevStats)
 		s.logger.Error("marketplace sync produced 0 skills; keeping previous snapshot", "errors", len(total.errs))
@@ -279,6 +282,7 @@ func (s *Syncer) syncManifest(
 
 	for _, res := range results {
 		merged.errs = append(merged.errs, res.errs...)
+		merged.withheld += res.withheld
 
 		for _, sk := range res.skills {
 			if _, dup := seen[sk.ID]; dup {
@@ -312,7 +316,7 @@ func (s *Syncer) syncPlugin(
 	if errors.Is(err, errPrivateProject) {
 		s.logger.Info("skipping private project", "marketplace", mp.ID, "plugin", entry.Name, "repo", source.Repo)
 
-		return syncResult{}
+		return syncResult{withheld: 1}
 	}
 
 	if err != nil {
@@ -346,8 +350,9 @@ func (s *Syncer) loadPluginFiles(
 	return s.fetchRepoTarball(ctx, source.Kind, source.Host, source.Repo, source.Ref, token)
 }
 
-// requireSharedProject returns errPrivateProject unless GitLab states that the project is
-// visible to every signed-in user. Any other failure counts as a failed download, so that
+// requireSharedProject returns errPrivateProject unless GitLab states that every signed-in
+// user can read the code of the project. An internal or public project can still limit its
+// repository to members, which GitLab reports as access level private. Any other failure counts as a failed download, so that
 // an unanswered question never adds a project to the index.
 func (s *Syncer) requireSharedProject(ctx context.Context, host, repo, token string) error {
 	resp, err := s.get(ctx, "gitlab", host, fmt.Sprintf("https://%s/api/v4/projects/%s", host, url.PathEscape(repo)), token)
@@ -357,19 +362,23 @@ func (s *Syncer) requireSharedProject(ctx context.Context, host, repo, token str
 	defer func() { _ = resp.Body.Close() }()
 
 	var project struct {
-		Visibility string `json:"visibility"`
+		Visibility       string `json:"visibility"`
+		RepositoryAccess string `json:"repository_access_level"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&project); err != nil {
 		return fmt.Errorf("read visibility from %s: %w", host, err)
 	}
 
-	switch project.Visibility {
-	case "internal", "public":
-		return nil
-	case "private":
+	shared := project.Visibility == "internal" || project.Visibility == "public"
+
+	switch {
+	case project.Visibility == "private", shared && project.RepositoryAccess == "private":
 		return errPrivateProject
+	case shared && project.RepositoryAccess == "enabled":
+		return nil
 	default:
-		return fmt.Errorf("%s reports unknown visibility %q", host, project.Visibility)
+		return fmt.Errorf("%s reports unknown visibility %q with repository access %q",
+			host, project.Visibility, project.RepositoryAccess)
 	}
 }
 

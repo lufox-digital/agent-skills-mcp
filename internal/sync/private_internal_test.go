@@ -18,17 +18,20 @@ func TestSyncOnceSkipsPrivateGitLabProjects(t *testing.T) {
 			gitlabArchiveURL: tarGz(t, tarEntry{name: "r/.claude-plugin/marketplace.json", content: `{"plugins":[
 				{"name":"open","source":{"source":"url","url":"https://git.example.com/team/open.git"}},
 				{"name":"secret","source":{"source":"url","url":"git@git.example.com:team/secret.git"}},
+				{"name":"members","source":{"source":"url","url":"https://git.example.com/team/members.git"}},
 				{"name":"unclear","source":{"source":"url","url":"https://git.example.com/team/unclear.git"}},
 				{"name":"broken","source":{"source":"url","url":"https://git.example.com/team/broken.git"}}
 			]}`}),
 			archive("open"):    tarGz(t, tarEntry{name: "r/SKILL.md", content: skillMD("open")}),
 			archive("secret"):  tarGz(t, tarEntry{name: "r/SKILL.md", content: skillMD("secret")}),
+			archive("members"): tarGz(t, tarEntry{name: "r/SKILL.md", content: skillMD("members")}),
 			archive("unclear"): tarGz(t, tarEntry{name: "r/SKILL.md", content: skillMD("unclear")}),
 			archive("broken"):  tarGz(t, tarEntry{name: "r/SKILL.md", content: skillMD("broken")}),
-			api + "open":       []byte(`{"visibility":"internal"}`),
-			api + "secret":     []byte(`{"visibility":"private"}`),
-			api + "unclear":    []byte(`{}`),
-			api + "broken":     []byte(`{"visibility":"internal"}`),
+			api + "open":       []byte(`{"visibility":"internal","repository_access_level":"enabled"}`),
+			api + "secret":     []byte(`{"visibility":"private","repository_access_level":"enabled"}`),
+			api + "members":    []byte(`{"visibility":"internal","repository_access_level":"private"}`),
+			api + "unclear":    []byte(`{"visibility":"internal"}`),
+			api + "broken":     []byte(`{"visibility":"internal","repository_access_level":"enabled"}`),
 		},
 		statuses: map[string]int{api + "broken": http.StatusBadGateway},
 	}
@@ -62,7 +65,36 @@ func TestSyncOnceSkipsPrivateGitLabProjects(t *testing.T) {
 	}
 
 	got, errs = names(false)
-	if want := []string{"broken", "open", "secret", "unclear"}; !slices.Equal(got, want) || errs != 0 {
+	if want := []string{"broken", "members", "open", "secret", "unclear"}; !slices.Equal(got, want) || errs != 0 {
 		t.Errorf("without skipping: skills = %v, errors = %d, want %v and 0", got, errs, want)
+	}
+}
+
+func TestSyncOnceDropsLastProjectThatTurnsPrivate(t *testing.T) {
+	t.Parallel()
+
+	const api = "https://git.example.com/api/v4/projects/team%2Fonly"
+
+	forge := &fakeForge{archives: map[string][]byte{
+		gitlabArchiveURL: tarGz(t, tarEntry{name: "r/.claude-plugin/marketplace.json", content: `{"plugins":[
+			{"name":"only","source":{"source":"url","url":"https://git.example.com/team/only.git"}}
+		]}`}),
+		api + "/repository/archive.tar.gz": tarGz(t, tarEntry{name: "r/SKILL.md", content: skillMD("only")}),
+		api:                                []byte(`{"visibility":"internal","repository_access_level":"enabled"}`),
+	}}
+
+	s, st := newTestSyncer(forge, gitlabMarketplace())
+	s.cfg.GitLabSkipPrivate = true
+	s.SyncOnce(t.Context())
+
+	if got := len(st.Skills()); got != 1 {
+		t.Fatalf("skills while internal = %d, want 1", got)
+	}
+
+	forge.archives[api] = []byte(`{"visibility":"private","repository_access_level":"enabled"}`)
+	s.SyncOnce(t.Context())
+
+	if got := len(st.Skills()); got != 0 {
+		t.Errorf("skills after turning private = %d, want 0", got)
 	}
 }
