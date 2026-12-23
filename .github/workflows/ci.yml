@@ -27,6 +27,11 @@ jobs:
       security-events: write
 
   container:
+    # One build per ref at a time. Of two parallel builds the older one can finish
+    # last, and the tag would then point at the older commit.
+    concurrency:
+      group: container-${{ github.ref }}
+      cancel-in-progress: false
     uses: lufox-digital/.github/.github/workflows/build-container.yml@main
     with:
       image-name: agent-skills-mcp
