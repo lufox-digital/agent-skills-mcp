@@ -11,7 +11,7 @@ Designed for organizations whose skill catalogs update daily and who want to dis
 * **Lock-Free Reads:** Uses an immutable snapshot swapped via `atomic.Pointer` — MCP clients never block during background syncs.
 * **Stable Generic Tool Surface:** Exposes 4 read-only tools (`search_skills`, `list_skills`, `get_skill`, `get_skill_file`), so adding or editing skills in Git never requires clicking *Refresh tools* in `gemini.admin.google.com`.
 * **Multi-Marketplace Priority:** Supports combining public and private marketplaces (GitHub + GitLab); higher-priority marketplaces (e.g. `internal`) automatically take precedence when both define the same skill name.
-* **Hardened Runtime:** Multi-stage build into `gcr.io/distroless/static-debian12:nonroot`, read-only root filesystem, `cap_drop: ALL`, and OAuth 2.0 Bearer verification via OIDC UserInfo.
+* **Hardened Runtime:** Multi-stage build into `gcr.io/distroless/static-debian13:nonroot`, read-only root filesystem, `cap_drop: ALL`, and OAuth 2.0 Bearer verification via OIDC UserInfo.
 
 ## Supported Marketplace Formats
 
@@ -53,6 +53,8 @@ Verify the health endpoint:
 ```bash
 curl -s http://127.0.0.1:8080/healthz
 ```
+
+The image contains a health check that queries the same endpoint with `/agent-skills-mcp healthcheck`. Docker reports the container as `starting` until the first sync is complete.
 
 Expose the service over **HTTPS (port 443)** via your reverse proxy (Caddy, Traefik, Nginx, or Cloud Run):
 * `POST https://skills-mcp.example.com/mcp` — StreamableHTTP MCP endpoint

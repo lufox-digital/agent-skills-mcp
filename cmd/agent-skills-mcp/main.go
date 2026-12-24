@@ -35,6 +35,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		if err := checkHealth(context.Background(), cfg.ListenAddr); err != nil {
+			logger.Error("health check failed", "error", err)
+			os.Exit(1)
+		}
+
+		return
+	}
+
 	level.Set(cfg.LogLevel)
 
 	if cfg.AuthMode == "disabled" {
