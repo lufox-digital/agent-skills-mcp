@@ -154,7 +154,7 @@ Both clients read the authorization server from the server's [protected resource
 | `OAUTH_ISSUER_URL` | `https://accounts.google.com` with the default `OAUTH_USERINFO_URL` | Issuer URL of the authorization server, exactly as its own metadata states it. Required for other providers when `MCP_PUBLIC_URL` is set |
 | `ALLOWED_EMAIL_DOMAINS` | *(required in `oidc` mode)* | Comma-separated allowlist of verified email domains |
 | `TOKEN_CACHE_TTL` | `5m` | TTL for hashed (`SHA-256`) valid token cache entries |
-| `ALLOWED_ORIGINS` | *(empty)* | Comma-separated browser origins accepted at `/mcp` (e.g. `https://app.example.com`); a request with any other `Origin` header gets HTTP 403. The server sends no CORS headers; add them in the reverse proxy for cross-origin browser clients |
+| `ALLOWED_ORIGINS` | *(empty)* | Comma-separated browser origins accepted at `/mcp` (e.g. `https://app.example.com`); a request with any other `Origin` header gets HTTP 403. `https://claude.ai`, `https://claude.com` and `https://chatgpt.com` are accepted as well when `MCP_PUBLIC_URL` is set. The server sends no CORS headers; add them in the reverse proxy for cross-origin browser clients |
 | `GITHUB_WEBHOOK_SECRET` | *(empty)* | HMAC-SHA256 secret for `/webhooks/github` |
 | `GITLAB_WEBHOOK_TOKEN` | *(empty)* | Secret token for `/webhooks/gitlab` |
 

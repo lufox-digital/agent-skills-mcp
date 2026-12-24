@@ -56,6 +56,9 @@ const (
 	googleIssuerURL   = "https://accounts.google.com"
 )
 
+// chatClientOrigins are the browser origins of the clients that MCP_PUBLIC_URL announces the sign-in to.
+var chatClientOrigins = []string{"https://claude.ai", "https://claude.com", "https://chatgpt.com"}
+
 // Load parses configuration from environment variables with secure defaults.
 func Load() (Config, error) {
 	cfg := Config{
@@ -264,6 +267,7 @@ func validateDiscovery(cfg *Config) error {
 	}
 
 	cfg.PublicURL = publicURL
+	cfg.AllowedOrigins = append(cfg.AllowedOrigins, chatClientOrigins...)
 
 	return nil
 }

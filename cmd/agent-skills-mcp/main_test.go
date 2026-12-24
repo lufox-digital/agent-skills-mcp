@@ -140,6 +140,41 @@ func TestMCPEndpointOrigin(t *testing.T) {
 	}
 }
 
+func TestChatClientOriginsReachSignIn(t *testing.T) {
+	t.Setenv("MARKETPLACES_JSON", "")
+	t.Setenv("PUBLIC_MARKETPLACE_REPO", "org/repo")
+	t.Setenv("AUTH_MODE", "oidc")
+	t.Setenv("ALLOWED_EMAIL_DOMAINS", "example.com")
+	t.Setenv("ALLOWED_ORIGINS", "https://app.example.com")
+
+	for publicURL, wantChat := range map[string]int{
+		"https://skills.example.com/mcp": http.StatusUnauthorized,
+		"":                               http.StatusForbidden,
+	} {
+		t.Setenv("MCP_PUBLIC_URL", publicURL)
+
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		h, _ := newTestMux(t, cfg)
+
+		for origin, want := range map[string]int{
+			"https://claude.ai":              wantChat,
+			"https://claude.com":             wantChat,
+			"https://chatgpt.com":            wantChat,
+			"https://app.example.com":        http.StatusUnauthorized,
+			"https://claude.ai.evil.example": http.StatusForbidden,
+			"http://claude.ai":               http.StatusForbidden,
+		} {
+			rec := serve(h, http.MethodPost, "/mcp", "{}", map[string]string{"Origin": origin})
+			if rec.Code != want {
+				t.Errorf("MCP_PUBLIC_URL %q, Origin %q = %d, want %d", publicURL, origin, rec.Code, want)
+			}
+		}
+	}
+}
+
 func TestWebhooksAreNotRegisteredWithoutSecret(t *testing.T) {
 	h, _ := newTestMux(t, config.Config{AuthMode: "oidc"})
 
