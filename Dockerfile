@@ -19,7 +19,7 @@ EXPOSE 8080
 USER nonroot:nonroot
 
 # The server listens only after the first sync of all marketplaces, hence the start period.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --start-interval=2s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --start-interval=2s --retries=3 \
     CMD ["/agent-skills-mcp", "healthcheck"]
 
 ENTRYPOINT ["/agent-skills-mcp"]
