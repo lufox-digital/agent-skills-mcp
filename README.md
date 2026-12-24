@@ -80,8 +80,8 @@ Do not route `/.well-known/oauth-protected-resource` without a suffix on a share
 ### 1. Create an OAuth 2.0 Client (Google Workspace OIDC or GitLab OIDC)
 
 For **Google Workspace OIDC** (recommended when your users sign in with Google Workspace):
-1. In Google Cloud Console, go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** (**Web application**).
-2. Set the OAuth consent screen to **Internal**.
+1. In Google Cloud Console, go to **Google Auth Platform → Clients → Create client** (**Web application**).
+2. Under **Google Auth Platform → Audience**, set the user type to **Internal**.
 3. Add the Authorized redirect URI:
    ```text
    https://vertexaisearch.cloud.google.com/oauth-redirect
@@ -105,6 +105,7 @@ For **Google Workspace OIDC** (recommended when your users sign in with Google W
      * **Authorization URL:** `https://accounts.google.com/o/oauth2/v2/auth` *(or `https://git.example.com/oauth/authorize`)*
      * **Token URL:** `https://oauth2.googleapis.com/token` *(or `https://git.example.com/oauth/token`)*
      * **Scopes:** `openid email`
+     * **Authorization URL Parameters** (Google only): `&access_type=offline&prompt=consent`, so that Gemini can renew the sign-in when the access token expires after one hour
      * **Client ID / Client Secret:** from Step 1
 3. Click **Verify**, save the connector, and set all four read-only tools to **Allow**.
 
@@ -126,7 +127,9 @@ Both clients read the authorization server from the server's [protected resource
    * **Claude:** `https://claude.ai/api/mcp/auth_callback`
    * **ChatGPT:** the redirect URI that ChatGPT shows on the management page of the MCP server
 3. Add the server URL as a custom connector and enter the client ID and secret. Do not choose automatic registration: Google does not offer it, and GitLab grants automatically registered clients only the `mcp` scope, which does not include the email address.
-4. Sign in with one account and call `list_skills` before you roll the connector out.
+4. Sign in with one account and call `list_skills` before you roll the connector out. Call it again after more than one hour: Google access tokens expire after one hour, and the client then needs a refresh token.
+
+With Google as the authorization server, the server asks clients for the scope `offline_access` in addition to `openid email`, because Google issues a refresh token only on request. Google returns the refresh token only on the first consent. If a client asks for a new sign-in every hour, remove its access under [Google Account connections](https://myaccount.google.com/connections) and connect again.
 
 ## Configuration Reference
 

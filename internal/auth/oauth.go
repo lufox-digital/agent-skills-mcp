@@ -120,7 +120,7 @@ func (v *Verifier) challenge(params string) string {
 		return "Bearer " + params
 	}
 
-	return fmt.Sprintf(`Bearer %s, resource_metadata=%q, scope=%q`, params, v.metadata.URL(), strings.Join(scopes, " "))
+	return fmt.Sprintf(`Bearer %s, resource_metadata=%q, scope=%q`, params, v.metadata.URL(), strings.Join(v.metadata.scopes, " "))
 }
 
 // Verify checks the SHA-256 token cache first, then validates the token via the OIDC UserInfo endpoint.

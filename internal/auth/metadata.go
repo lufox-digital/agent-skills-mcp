@@ -10,13 +10,14 @@ import (
 // MetadataPath is the well-known path of the protected resource metadata (RFC 9728).
 const MetadataPath = "/.well-known/oauth-protected-resource"
 
-// scopes are the permissions a token needs for the UserInfo endpoint to return a verified email.
-var scopes = []string{"openid", "email"}
+// googleIssuer is the authorization server that needs the offline_access scope.
+const googleIssuer = "https://accounts.google.com"
 
 // ResourceMetadata tells MCP clients which authorization server issues tokens for this server.
 type ResourceMetadata struct {
 	resource string
 	issuer   string
+	scopes   []string
 	path     string // path of the resource, without a trailing slash
 	url      string
 }
@@ -25,9 +26,19 @@ type ResourceMetadata struct {
 func NewResourceMetadata(publicURL *url.URL, issuer string) *ResourceMetadata {
 	path := strings.TrimSuffix(publicURL.EscapedPath(), "/")
 
+	// The UserInfo endpoint returns a verified email for these two scopes.
+	scopes := []string{"openid", "email"}
+
+	// MCP leaves offline_access to the metadata of the authorization server. Google does not
+	// list it there, but issues refresh tokens only on request, and access tokens last one hour.
+	if issuer == googleIssuer {
+		scopes = append(scopes, "offline_access")
+	}
+
 	return &ResourceMetadata{
 		resource: publicURL.String(),
 		issuer:   issuer,
+		scopes:   scopes,
 		path:     path,
 		url:      publicURL.Scheme + "://" + publicURL.Host + MetadataPath + path,
 	}
@@ -60,7 +71,7 @@ func (m *ResourceMetadata) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"resource":                 m.resource,
 		"authorization_servers":    []string{m.issuer},
-		"scopes_supported":         scopes,
+		"scopes_supported":         m.scopes,
 		"bearer_methods_supported": []string{"header"},
 		"resource_name":            "Agent Skills",
 	})
