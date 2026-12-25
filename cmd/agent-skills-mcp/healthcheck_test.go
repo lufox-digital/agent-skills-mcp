@@ -61,11 +61,13 @@ func TestHealthURL(t *testing.T) {
 		"[::]:8080":      "http://127.0.0.1:8080/healthz",
 		"127.0.0.2:8080": "http://127.0.0.2:8080/healthz",
 		"[::1]:8080":     "http://[::1]:8080/healthz",
+		":http":          "http://127.0.0.1:80/healthz",
 		"8080":           "",
+		":no-such-port":  "",
 	}
 
 	for addr, want := range tests {
-		got, err := healthURL(addr)
+		got, err := healthURL(t.Context(), addr)
 		if got != want || (err != nil) != (want == "") {
 			t.Errorf("healthURL(%q) = %q, %v; want %q", addr, got, err, want)
 		}

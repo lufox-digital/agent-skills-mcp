@@ -54,7 +54,7 @@ Verify the health endpoint:
 curl -s http://127.0.0.1:8080/healthz
 ```
 
-The image contains a health check that queries the same endpoint with `/agent-skills-mcp healthcheck`. Docker reports the container as `starting` until the first sync is complete.
+The image contains a health check that queries the same endpoint with `/agent-skills-mcp healthcheck`. Docker reports the container as `starting` until the first sync is complete. If the first sync takes longer than the start period of 600 seconds, Docker reports `unhealthy` after three more failed checks, and `healthy` as soon as a check succeeds.
 
 Expose the service over **HTTPS (port 443)** via your reverse proxy (Caddy, Traefik, Nginx, or Cloud Run):
 * `POST https://skills-mcp.example.com/mcp` — StreamableHTTP MCP endpoint

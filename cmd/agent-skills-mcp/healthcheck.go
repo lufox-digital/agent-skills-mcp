@@ -6,13 +6,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
 // checkHealth asks the server that listens on listenAddr for /healthz. The container
 // image has no shell and no HTTP client, so the binary itself is the probe.
 func checkHealth(ctx context.Context, listenAddr string) error {
-	target, err := healthURL(listenAddr)
+	target, err := healthURL(ctx, listenAddr)
 	if err != nil {
 		return err
 	}
@@ -44,7 +45,7 @@ func checkHealth(ctx context.Context, listenAddr string) error {
 
 // healthURL turns a listen address into the URL of the health endpoint. An address
 // without a specific host, such as ":8080" or "0.0.0.0:8080", is reached over loopback.
-func healthURL(listenAddr string) (string, error) {
+func healthURL(ctx context.Context, listenAddr string) (string, error) {
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return "", fmt.Errorf("invalid LISTEN_ADDR: %w", err)
@@ -54,7 +55,13 @@ func healthURL(listenAddr string) (string, error) {
 		host = "127.0.0.1"
 	}
 
-	u := url.URL{Scheme: "http", Host: net.JoinHostPort(host, port), Path: "/healthz"}
+	// The server also accepts a service name as the port, a URL does not.
+	portNumber, err := net.DefaultResolver.LookupPort(ctx, "tcp", port)
+	if err != nil {
+		return "", fmt.Errorf("invalid LISTEN_ADDR: %w", err)
+	}
+
+	u := url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(portNumber)), Path: "/healthz"}
 
 	return u.String(), nil
 }
